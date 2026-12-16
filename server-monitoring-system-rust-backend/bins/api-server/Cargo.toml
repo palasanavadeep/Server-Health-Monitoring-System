@@ -1,0 +1,25 @@
+[package]
+name = "api-server"
+version = "2.0.0"
+edition = "2021"
+
+[[bin]]
+name = "api-server"
+path = "src/main.rs"
+
+[dependencies]
+application = { path = "../../crates/application" }
+domain = { path = "../../crates/domain" }
+infra-clickhouse = { path = "../../crates/infra-clickhouse" }
+infra-kafka = { path = "../../crates/infra-kafka" }
+infra-postgres = { path = "../../crates/infra-postgres" }
+infra-redis = { path = "../../crates/infra-redis" }
+observability = { path = "../../crates/observability" }
+resilience = { path = "../../crates/resilience" }
+transport-http = { path = "../../crates/transport-http" }
+
+actix-cors = "0.7"
+actix-web = "4"
+dotenvy = "0.15"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

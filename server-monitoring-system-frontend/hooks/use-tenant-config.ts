@@ -1,12 +1,11 @@
 "use client";
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { clientApi, TenantConfig, TenantConfigUpdate, HistogramProfile } from '@/lib/api';
+import { clientApi, TenantConfig, TenantConfigUpdate } from '@/lib/api';
 
 export const TENANT_CONFIG_KEYS = {
     CONFIG: (clientId: string) => ['tenantConfig', clientId],
     CURRENT_CONFIG: ['tenantConfig', 'current'],
-    PROFILES: ['histogramProfiles'],
 };
 
 export function useTenantConfigQuery(clientId?: string, options = {}) {
@@ -51,14 +50,5 @@ export function useUpdateCurrentTenantConfigMutation() {
             queryClient.invalidateQueries({ queryKey: TENANT_CONFIG_KEYS.CURRENT_CONFIG });
             queryClient.invalidateQueries({ queryKey: ['apisMetrics'] });
         },
-    });
-}
-
-export function useHistogramProfilesQuery(options = {}) {
-    return useQuery<HistogramProfile[]>({
-        queryKey: TENANT_CONFIG_KEYS.PROFILES,
-        queryFn: () => clientApi.getHistogramProfiles(),
-        staleTime: 60_000 * 5, // profiles rarely change
-        ...options,
     });
 }

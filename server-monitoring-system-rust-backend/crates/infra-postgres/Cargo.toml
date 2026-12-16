@@ -1,0 +1,16 @@
+[package]
+name = "infra-postgres"
+version = "2.0.0"
+edition = "2021"
+
+[dependencies]
+application = { path = "../application" }
+domain = { path = "../domain" }
+
+async-trait = "0.1"
+bcrypt = "0.16"
+chrono = { version = "0.4", features = ["serde"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }

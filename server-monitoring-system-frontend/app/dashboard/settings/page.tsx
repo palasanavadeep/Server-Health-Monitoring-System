@@ -174,8 +174,8 @@ export default function SettingsPage() {
                         </h2>
                         <p className="text-xs text-zinc-400 mt-0.5">
                             {user?.clientId
-                                ? "Active latency calculation thresholds, histogram lenses, and quota caps for your organization."
-                                : "Manage per-tenant Apdex thresholds, quantile histogram profiles, and ingest limits."}
+                                ? "Active Apdex thresholds, retention windows, and quota caps for your organization."
+                                : "Manage per-tenant Apdex thresholds, retention windows, and ingest limits."}
                         </p>
                     </div>
                     <Link href="/dashboard/client-config">
@@ -195,17 +195,11 @@ export default function SettingsPage() {
                     isTenantConfigLoading ? (
                         <div className="py-6 text-center text-xs text-zinc-500">Loading telemetry settings...</div>
                     ) : (
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                             <div className="p-3 rounded bg-[#0E1014] border border-[#242932]">
                                 <span className="text-[10px] uppercase font-semibold text-zinc-400 block">Apdex Target (T)</span>
                                 <span className="text-sm font-mono font-bold text-[#4CB8D6] mt-1 block">
                                     {tenantConfig?.apdexThresholdMs || 500} ms
-                                </span>
-                            </div>
-                            <div className="p-3 rounded bg-[#0E1014] border border-[#242932]">
-                                <span className="text-[10px] uppercase font-semibold text-zinc-400 block">Histogram Lens</span>
-                                <span className="text-sm font-semibold text-zinc-200 capitalize mt-1 block">
-                                    {tenantConfig?.histogramProfile?.name?.replace('_', ' ') || 'Standard'}
                                 </span>
                             </div>
                             <div className="p-3 rounded bg-[#0E1014] border border-[#242932]">

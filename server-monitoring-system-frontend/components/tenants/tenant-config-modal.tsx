@@ -7,8 +7,7 @@ import { useToast } from '@/contexts/toast-context';
 import { useAuth } from '@/contexts/auth-context';
 import { 
     useTenantConfigQuery, 
-    useUpdateTenantConfigMutation, 
-    useHistogramProfilesQuery 
+    useUpdateTenantConfigMutation 
 } from '@/hooks/use-tenant-config';
 import { 
     Gauge, 
@@ -47,14 +46,10 @@ export function TenantConfigModal({
     const { data: config, isPending: isLoadingConfig } = useTenantConfigQuery(clientId, {
         enabled: isOpen && !!clientId,
     });
-    const { data: profiles = [] } = useHistogramProfilesQuery({
-        enabled: isOpen,
-    });
     const updateMutation = useUpdateTenantConfigMutation();
 
     // Form state
     const [apdexThresholdMs, setApdexThresholdMs] = useState(500);
-    const [selectedProfile, setSelectedProfile] = useState('standard');
     const [dataRetentionDays, setDataRetentionDays] = useState(90);
     const [isQuotaUnlimited, setIsQuotaUnlimited] = useState(true);
     const [dailyIngestQuota, setDailyIngestQuota] = useState<number>(100_000);
@@ -63,7 +58,6 @@ export function TenantConfigModal({
     useEffect(() => {
         if (config) {
             setApdexThresholdMs(config.apdexThresholdMs || 500);
-            setSelectedProfile(config.histogramProfile?.name || 'standard');
             setDataRetentionDays(config.dataRetentionDays || 90);
             if (config.dailyIngestQuota !== null && config.dailyIngestQuota !== undefined) {
                 setIsQuotaUnlimited(false);
@@ -86,7 +80,6 @@ export function TenantConfigModal({
                 clientId,
                 data: {
                     apdexThresholdMs,
-                    histogramProfile: selectedProfile,
                     dataRetentionDays,
                     dailyIngestQuota: isQuotaUnlimited ? null : dailyIngestQuota,
                 },
@@ -103,7 +96,7 @@ export function TenantConfigModal({
             isOpen={isOpen}
             onClose={onClose}
             title={`Tenant Telemetry Config: ${clientName}`}
-            description="Fine-tune per-tenant metric interpretation, histogram profile lenses, data retention, and ingest quotas."
+            description="Fine-tune per-tenant Apdex targets, data retention, and ingest quotas."
             maxWidth="max-w-2xl"
         >
             {isLoadingConfig ? (
@@ -174,54 +167,6 @@ export function TenantConfigModal({
                                     {preset}ms
                                 </button>
                             ))}
-                        </div>
-                    </div>
-
-                    {/* Histogram Profile Lens */}
-                    <div className="space-y-2 p-4 rounded-lg bg-[#0E1014] border border-[#242932]">
-                        <div className="flex items-center gap-2">
-                            <Layers className="w-4 h-4 text-[#48B982]" />
-                            <label className="text-xs font-semibold text-zinc-200 uppercase tracking-wide">
-                                Histogram Percentile Profile
-                            </label>
-                        </div>
-                        <p className="text-[11px] text-zinc-400 leading-relaxed">
-                            Determines the resolution lens used to interpolate p50–p99 latency quantiles. All metrics are stored with 23 standard buckets.
-                        </p>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2">
-                            {profiles.length > 0 ? (
-                                profiles.map((p) => {
-                                    const isSelected = selectedProfile === p.name;
-                                    return (
-                                        <div
-                                            key={p.name}
-                                            onClick={() => setSelectedProfile(p.name)}
-                                            className={`p-3 rounded-lg border cursor-pointer transition-all ${
-                                                isSelected
-                                                    ? 'bg-[#48B982]/10 border-[#48B982]/50 shadow-sm'
-                                                    : 'bg-[#111419] border-[#242932] hover:border-zinc-700'
-                                            }`}
-                                        >
-                                            <div className="flex items-center justify-between mb-1">
-                                                <span className="text-xs font-semibold text-zinc-200 capitalize">
-                                                    {p.name.replace('_', ' ')}
-                                                </span>
-                                                {isSelected && <Check size={13} className="text-[#48B982]" />}
-                                            </div>
-                                            <p className="text-[10px] text-zinc-400 line-clamp-2 leading-relaxed">
-                                                {p.description}
-                                            </p>
-                                            <div className="mt-2 text-[10px] font-mono text-zinc-500">
-                                                {p.bucketBounds?.length || 0} visible buckets
-                                            </div>
-                                        </div>
-                                    );
-                                })
-                            ) : (
-                                <div className="p-3 rounded bg-[#111419] border border-[#242932] text-xs text-zinc-400 col-span-3">
-                                    Standard profile (23 cumulative buckets)
-                                </div>
-                            )}
                         </div>
                     </div>
 

@@ -1,6 +1,6 @@
 services:
 
-  # ── Infrastructure ──────────────────────────────────────────────────────────
+  # ── Control Plane OLTP (PostgreSQL) ─────────────────────────────────────────
 
   postgres:
     image: postgres:15-alpine
@@ -24,84 +24,105 @@ services:
       timeout: 5s
       retries: 5
 
-  mongo:
-    image: mongo:6.0
-    container_name: server-monitoring-mongo
-    ports:
-      - "27017:27017"
-    volumes:
-      - mongo_data:/data/db
-    networks:
-      - server-monitoring-network
-    restart: unless-stopped
+  # ── Analytics OLAP (ClickHouse) ─────────────────────────────────────────────
 
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    container_name: server-monitoring-rabbitmq
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: server-monitoring-clickhouse
     environment:
-      RABBITMQ_DEFAULT_USER: admin
-      RABBITMQ_DEFAULT_PASS: admin
-      RABBITMQ_DEFAULT_VHOST: server_monitoring
+      CLICKHOUSE_DB: server_monitoring
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
     ports:
-      - "5672:5672"   # AMQP Port
-      - "15672:15672" # Management UI Port
+      - "8123:8123"
+      - "9000:9000"
     volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
+      - clickhouse_data:/var/lib/clickhouse
+      - ./scripts/init-clickhouse.sql:/docker-entrypoint-initdb.d/init-clickhouse.sql
     networks:
       - server-monitoring-network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8123/ping"]
+      interval: 10s
+      timeout: 5s
       retries: 5
 
-  pgadmin:
-    image: dpage/pgadmin4:7
-    container_name: server-monitoring-pgadmin
+  # ── Event Backbone (Kafka KRaft) ────────────────────────────────────────────
+
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: server-monitoring-kafka
     environment:
-      PGADMIN_DEFAULT_EMAIL: admin@gmail.com
-      PGADMIN_DEFAULT_PASSWORD: admin
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 6
     ports:
-      - "8080:80"
+      - "9092:9092"
     volumes:
-      - pgadmin_data:/var/lib/pgadmin
+      - kafka_data:/var/lib/kafka/data
     networks:
       - server-monitoring-network
     restart: unless-stopped
-    depends_on:
-      - postgres
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
 
-  # ── Application ─────────────────────────────────────────────────────────────
+  # ── Distributed Cache & Quotas (Redis) ──────────────────────────────────────
 
-  api-app:
+  redis:
+    image: redis:7-alpine
+    container_name: server-monitoring-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - server-monitoring-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Application Services ────────────────────────────────────────────────────
+
+  api-server:
     build:
       context: .
       dockerfile: Dockerfile
       target: runtime
-    container_name: server-monitoring-app
+    container_name: server-monitoring-api
     command: ["api-server"]
     environment:
       NODE_ENV: production
       PORT: 5000
-      # MongoDB
-      MONGO_URI: mongodb://mongo:27017/server_monitoring
-      MONGO_DB_NAME: server_monitoring
-      # PostgreSQL
       PG_HOST: postgres
       PG_PORT: 5432
       PG_DATABASE: server_monitoring
       PG_USER: postgres
       PG_PASSWORD: npalasa
-      # RabbitMQ
-      RABBITMQ_URL: amqp://admin:admin@rabbitmq:5672/server_monitoring
-      RABBITMQ_QUEUE: server_hits
-      # Security
-      JWT_SECRET: ${JWT_SECRET}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DB: server_monitoring
+      CLICKHOUSE_USER: default
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_RAW_HITS_TOPIC: api.hits.raw
+      REDIS_URL: redis://redis:6379
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      JWT_SECRET: ${JWT_SECRET:-dev_local_jwt_secret_change_in_production_32chars}
       JWT_EXPIRES_IN: 24h
-      # Rate Limiting
-      RATE_LIMIT_WINDOW_MS: 60000
-      RATE_LIMIT_MAX_REQUESTS: 100
     ports:
       - "5000:5000"
     volumes:
@@ -111,87 +132,56 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      rabbitmq:
+      clickhouse:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:5000/health"]
       interval: 30s
       timeout: 10s
       retries: 3
 
-  consumer:
+  ingestor-worker:
     build:
       context: .
       dockerfile: Dockerfile
       target: runtime
-    container_name: server-monitoring-consumer
-    command: ["consumer"]
+    container_name: server-monitoring-ingestor-worker
+    command: ["ingestor-worker"]
     environment:
       NODE_ENV: production
-      # MongoDB — only DB this worker needs
-      MONGO_URI: mongodb://mongo:27017/server_monitoring
-      MONGO_DB_NAME: server_monitoring
-      # RabbitMQ
-      RABBITMQ_URL: amqp://admin:admin@rabbitmq:5672/server_monitoring
-      RABBITMQ_QUEUE: server_hits
-      # Required by AppConfig::from_env() even though this worker skips PG
-      JWT_SECRET: ${JWT_SECRET}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DB: server_monitoring
+      CLICKHOUSE_USER: default
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_RAW_HITS_TOPIC: api.hits.raw
+      KAFKA_CONSUMER_GROUP: clickhouse-analytics-ingestor
+      WORKER_BATCH_MAX_SIZE: 2000
+      WORKER_BATCH_FLUSH_INTERVAL_MS: 500
     volumes:
       - ./logs:/app/logs
     networks:
       - server-monitoring-network
     depends_on:
-      mongo:
-        condition: service_started
-      rabbitmq:
+      clickhouse:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     restart: unless-stopped
-
-  metrics-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: runtime
-    container_name: server-monitoring-metrics-worker
-    command: ["metrics-worker"]
-    environment:
-      NODE_ENV: production
-      # PostgreSQL — only DB this worker needs
-      PG_HOST: postgres
-      PG_PORT: 5432
-      PG_DATABASE: server_monitoring
-      PG_USER: postgres
-      PG_PASSWORD: npalasa
-      # RabbitMQ
-      RABBITMQ_URL: amqp://admin:admin@rabbitmq:5672/server_monitoring
-      RABBITMQ_QUEUE: server_hits
-      # Required by AppConfig::from_env()
-      JWT_SECRET: ${JWT_SECRET}
-    volumes:
-      - ./logs:/app/logs
-    networks:
-      - server-monitoring-network
-    depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-    restart: unless-stopped
-
-# ── Volumes ───────────────────────────────────────────────────────────────────
 
 volumes:
   postgres_data:
     driver: local
-  rabbitmq_data:
+  clickhouse_data:
     driver: local
-  mongo_data:
+  kafka_data:
     driver: local
-  pgadmin_data:
+  redis_data:
     driver: local
-
-# ── Network ───────────────────────────────────────────────────────────────────
 
 networks:
   server-monitoring-network:

@@ -1,0 +1,15 @@
+[package]
+name = "infra-redis"
+version = "2.0.0"
+edition = "2021"
+
+[dependencies]
+application = { path = "../application" }
+domain = { path = "../domain" }
+
+async-trait = "0.1"
+chrono = "0.4"
+futures = "0.3"
+redis = { version = "0.28", features = ["tokio-comp", "connection-manager"] }
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+tracing = "0.1"

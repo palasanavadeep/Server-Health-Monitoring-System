@@ -1,0 +1,20 @@
+[package]
+name = "ingestor-worker"
+version = "2.0.0"
+edition = "2021"
+
+[[bin]]
+name = "ingestor-worker"
+path = "src/main.rs"
+
+[dependencies]
+application = { path = "../../crates/application" }
+domain = { path = "../../crates/domain" }
+infra-clickhouse = { path = "../../crates/infra-clickhouse" }
+infra-kafka = { path = "../../crates/infra-kafka" }
+observability = { path = "../../crates/observability" }
+resilience = { path = "../../crates/resilience" }
+
+dotenvy = "0.15"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

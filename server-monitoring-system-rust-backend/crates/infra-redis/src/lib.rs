@@ -1,0 +1,292 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use redis::aio::ConnectionManager;
+use redis::{AsyncCommands, Client};
+
+use application::cache::in_memory::{
+    InMemoryApiKeyCache, InMemoryQuotaTracker, InMemoryTenantConfigCache,
+};
+use application::config::RedisConfig;
+use application::ports::cache::{
+    ApiKeyCachePort, BoxFuture, CachedApiKeyEntry, QuotaCheckResult, QuotaTrackerPort,
+    TenantConfigCachePort,
+};
+use application::ports::health::{HealthComponentStatus, HealthProbe};
+use domain::tenant_config::TenantConfig;
+use domain::DomainError;
+
+/// Shared Redis client + connection manager for distributed quotas and L1 cache invalidation.
+#[derive(Clone)]
+pub struct RedisHandles {
+    pub client: Client,
+    pub manager: ConnectionManager,
+    pub key_prefix: String,
+}
+
+impl RedisHandles {
+    pub async fn connect(cfg: &RedisConfig) -> Result<Option<Self>, DomainError> {
+        let Some(ref url) = cfg.url else {
+            tracing::info!("REDIS_URL not configured — using in-process caches and quotas");
+            return Ok(None);
+        };
+
+        let client = Client::open(url.as_str())
+            .map_err(|e| DomainError::storage(format!("Redis client open failed: {e}")))?;
+        let manager = ConnectionManager::new(client.clone())
+            .await
+            .map_err(|e| DomainError::storage(format!("Redis connection manager failed: {e}")))?;
+
+        tracing::info!("Redis connected for distributed quotas and cache invalidation");
+        Ok(Some(Self {
+            client,
+            manager,
+            key_prefix: cfg.key_prefix.clone(),
+        }))
+    }
+
+    pub fn api_key_invalidation_channel(&self) -> String {
+        format!("{}:inv:apikey", self.key_prefix)
+    }
+
+    pub fn tenant_config_invalidation_channel(&self) -> String {
+        format!("{}:inv:tenantcfg", self.key_prefix)
+    }
+}
+
+pub struct RedisHealthProbe {
+    manager: ConnectionManager,
+}
+
+impl RedisHealthProbe {
+    pub fn new(manager: ConnectionManager) -> Self {
+        Self { manager }
+    }
+}
+
+#[async_trait]
+impl HealthProbe for RedisHealthProbe {
+    fn component_name(&self) -> &'static str {
+        "redis"
+    }
+
+    async fn check(&self) -> HealthComponentStatus {
+        let mut conn = self.manager.clone();
+        let res: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut conn).await;
+        let healthy = res.is_ok();
+        HealthComponentStatus {
+            name: "redis".to_string(),
+            healthy,
+            status: if healthy { "up" } else { "down" }.to_string(),
+        }
+    }
+}
+
+/// Distributed daily ingest quota tracker backed by Redis (`INCRBY` + `EXPIRE`),
+/// with automatic fail-open fallback to in-process tracking if Redis is briefly unreachable.
+pub struct RedisQuotaTracker {
+    manager: ConnectionManager,
+    prefix: String,
+    fallback: InMemoryQuotaTracker,
+}
+
+impl RedisQuotaTracker {
+    pub fn new(handles: &RedisHandles) -> Self {
+        Self {
+            manager: handles.manager.clone(),
+            prefix: handles.key_prefix.clone(),
+            fallback: InMemoryQuotaTracker::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl QuotaTrackerPort for RedisQuotaTracker {
+    async fn check_and_increment(
+        &self,
+        client_id: &str,
+        quota: Option<i64>,
+        increment: i64,
+    ) -> Result<QuotaCheckResult, DomainError> {
+        let Some(limit) = quota else {
+            return Ok(QuotaCheckResult::Unlimited);
+        };
+
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let key = format!("{}:quota:{client_id}:{today}", self.prefix);
+        let mut conn = self.manager.clone();
+
+        let res: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .incr(&key, increment)
+            .expire(&key, 90_000)
+            .ignore()
+            .query_async::<Vec<i64>>(&mut conn)
+            .await
+            .map(|vals| vals.into_iter().next().unwrap_or(increment));
+
+        match res {
+            Ok(count) => {
+                if count > limit {
+                    Ok(QuotaCheckResult::Exceeded { count, limit })
+                } else {
+                    Ok(QuotaCheckResult::Allowed { count })
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Redis quota check failed — falling back to local counter");
+                self.fallback
+                    .check_and_increment(client_id, quota, increment)
+                    .await
+            }
+        }
+    }
+
+    async fn prune_stale_entries(&self) {
+        self.fallback.prune_stale_entries().await;
+    }
+}
+
+/// L1 moka API key cache + Redis Pub/Sub cross-instance invalidation.
+pub struct RedisSyncedApiKeyCache {
+    local: Arc<InMemoryApiKeyCache>,
+    handles: RedisHandles,
+}
+
+impl RedisSyncedApiKeyCache {
+    pub fn new(local: Arc<InMemoryApiKeyCache>, handles: RedisHandles) -> Self {
+        Self { local, handles }
+    }
+
+    pub fn spawn_invalidation_listener(&self) {
+        let client = self.handles.client.clone();
+        let channel = self.handles.api_key_invalidation_channel();
+        let local = self.local.clone();
+
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            loop {
+                match client.get_async_pubsub().await {
+                    Ok(mut pubsub) => {
+                        if let Err(e) = pubsub.subscribe(&channel).await {
+                            tracing::error!(error = %e, "Redis Pub/Sub subscribe failed");
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        let mut stream = pubsub.on_message();
+                        while let Some(msg) = stream.next().await {
+                            if let Ok(payload) = msg.get_payload::<String>() {
+                                if let Some(key_id) = payload.strip_prefix("id:") {
+                                    local.invalidate_by_key_id(key_id).await;
+                                } else if let Some(raw_key) = payload.strip_prefix("raw:") {
+                                    local.invalidate_by_raw_key(raw_key).await;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Redis Pub/Sub connect failed — retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl ApiKeyCachePort for RedisSyncedApiKeyCache {
+    async fn get_or_load(
+        &self,
+        raw_api_key: &str,
+        loader: Box<
+            dyn FnOnce() -> BoxFuture<'static, Result<CachedApiKeyEntry, DomainError>> + Send,
+        >,
+    ) -> Result<Arc<CachedApiKeyEntry>, DomainError> {
+        self.local.get_or_load(raw_api_key, loader).await
+    }
+
+    async fn invalidate_by_key_id(&self, key_id: &str) {
+        self.local.invalidate_by_key_id(key_id).await;
+        let mut conn = self.handles.manager.clone();
+        let channel = self.handles.api_key_invalidation_channel();
+        let msg = format!("id:{key_id}");
+        if let Err(e) = conn.publish::<_, _, i64>(&channel, msg).await {
+            tracing::warn!(error = %e, "Failed to broadcast API key invalidation");
+        }
+    }
+
+    async fn invalidate_by_raw_key(&self, raw_api_key: &str) {
+        self.local.invalidate_by_raw_key(raw_api_key).await;
+        let mut conn = self.handles.manager.clone();
+        let channel = self.handles.api_key_invalidation_channel();
+        let msg = format!("raw:{raw_api_key}");
+        if let Err(e) = conn.publish::<_, _, i64>(&channel, msg).await {
+            tracing::warn!(error = %e, "Failed to broadcast API key invalidation");
+        }
+    }
+}
+
+/// L1 moka TenantConfig cache + Redis Pub/Sub cross-instance invalidation.
+pub struct RedisSyncedTenantConfigCache {
+    local: Arc<InMemoryTenantConfigCache>,
+    handles: RedisHandles,
+}
+
+impl RedisSyncedTenantConfigCache {
+    pub fn new(local: Arc<InMemoryTenantConfigCache>, handles: RedisHandles) -> Self {
+        Self { local, handles }
+    }
+
+    pub fn spawn_invalidation_listener(&self) {
+        let client = self.handles.client.clone();
+        let channel = self.handles.tenant_config_invalidation_channel();
+        let local = self.local.clone();
+
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            loop {
+                match client.get_async_pubsub().await {
+                    Ok(mut pubsub) => {
+                        if let Err(e) = pubsub.subscribe(&channel).await {
+                            tracing::error!(error = %e, "Redis Pub/Sub tenant_config subscribe failed");
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        let mut stream = pubsub.on_message();
+                        while let Some(msg) = stream.next().await {
+                            if let Ok(client_id) = msg.get_payload::<String>() {
+                                local.invalidate(&client_id).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Redis Pub/Sub connect failed — retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl TenantConfigCachePort for RedisSyncedTenantConfigCache {
+    async fn get_or_load(
+        &self,
+        client_id: &str,
+        loader: Box<dyn FnOnce() -> BoxFuture<'static, Result<TenantConfig, DomainError>> + Send>,
+    ) -> Result<Arc<TenantConfig>, DomainError> {
+        self.local.get_or_load(client_id, loader).await
+    }
+
+    async fn invalidate(&self, client_id: &str) {
+        self.local.invalidate(client_id).await;
+        let mut conn = self.handles.manager.clone();
+        let channel = self.handles.tenant_config_invalidation_channel();
+        if let Err(e) = conn.publish::<_, _, i64>(&channel, client_id).await {
+            tracing::warn!(error = %e, "Failed to broadcast tenant config invalidation");
+        }
+    }
+}

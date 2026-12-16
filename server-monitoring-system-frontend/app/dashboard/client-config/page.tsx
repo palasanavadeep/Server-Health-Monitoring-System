@@ -6,8 +6,7 @@ import { useAuth } from '@/contexts/auth-context';
 import { useToast } from '@/contexts/toast-context';
 import { 
     useTenantConfigQuery, 
-    useUpdateTenantConfigMutation, 
-    useHistogramProfilesQuery 
+    useUpdateTenantConfigMutation 
 } from '@/hooks/use-tenant-config';
 import { useClientsQuery } from '@/hooks/use-client-queries';
 import { Button } from '@/components/ui/button';
@@ -76,7 +75,7 @@ export default function ClientConfigPage() {
         return null;
     }, [isSuperAdmin, clients, effectiveClientId]);
 
-    // Query telemetry configuration and histogram profiles
+    // Query telemetry configuration
     const { 
         data: config, 
         isPending: isLoadingConfig, 
@@ -85,12 +84,10 @@ export default function ClientConfigPage() {
         enabled: !!effectiveClientId,
     });
 
-    const { data: profiles = [], isPending: isLoadingProfiles } = useHistogramProfilesQuery();
     const updateMutation = useUpdateTenantConfigMutation();
 
     // Local form state
     const [apdexThresholdMs, setApdexThresholdMs] = useState(500);
-    const [selectedProfile, setSelectedProfile] = useState('standard');
     const [dataRetentionDays, setDataRetentionDays] = useState(90);
     const [isQuotaUnlimited, setIsQuotaUnlimited] = useState(true);
     const [dailyIngestQuota, setDailyIngestQuota] = useState<number>(100_000);
@@ -99,7 +96,6 @@ export default function ClientConfigPage() {
     useEffect(() => {
         if (config) {
             setApdexThresholdMs(config.apdexThresholdMs || 500);
-            setSelectedProfile(config.histogramProfile?.name || 'standard');
             setDataRetentionDays(config.dataRetentionDays || 90);
             if (config.dailyIngestQuota !== null && config.dailyIngestQuota !== undefined) {
                 setIsQuotaUnlimited(false);
@@ -119,16 +115,14 @@ export default function ClientConfigPage() {
 
         return (
             apdexThresholdMs !== (config.apdexThresholdMs || 500) ||
-            selectedProfile !== (config.histogramProfile?.name || 'standard') ||
             dataRetentionDays !== (config.dataRetentionDays || 90) ||
             currentQuota !== serverQuota
         );
-    }, [config, apdexThresholdMs, selectedProfile, dataRetentionDays, isQuotaUnlimited, dailyIngestQuota]);
+    }, [config, apdexThresholdMs, dataRetentionDays, isQuotaUnlimited, dailyIngestQuota]);
 
     const handleReset = () => {
         if (config) {
             setApdexThresholdMs(config.apdexThresholdMs || 500);
-            setSelectedProfile(config.histogramProfile?.name || 'standard');
             setDataRetentionDays(config.dataRetentionDays || 90);
             if (config.dailyIngestQuota !== null && config.dailyIngestQuota !== undefined) {
                 setIsQuotaUnlimited(false);
@@ -159,7 +153,6 @@ export default function ClientConfigPage() {
                 clientId: effectiveClientId,
                 data: {
                     apdexThresholdMs,
-                    histogramProfile: selectedProfile,
                     dataRetentionDays,
                     dailyIngestQuota: isQuotaUnlimited ? null : dailyIngestQuota,
                 },
@@ -195,7 +188,7 @@ export default function ClientConfigPage() {
                         </h1>
                     </div>
                     <p className="text-xs text-zinc-400 mt-1">
-                        Fine-tune per-tenant metric interpretation, Apdex T latency satisfaction thresholds, quantile histogram profiles, data retention, and ingest limits.
+                        Fine-tune per-tenant Apdex T latency satisfaction thresholds, data retention, and ingest limits.
                     </p>
                 </div>
 
@@ -340,62 +333,6 @@ export default function ClientConfigPage() {
                                     {preset}ms
                                 </button>
                             ))}
-                        </div>
-                    </div>
-
-                    {/* Histogram Quantile Profiles */}
-                    <div className="surface-panel p-5 space-y-3">
-                        <div className="flex items-center gap-2">
-                            <Layers className="w-4 h-4 text-[#48B982]" />
-                            <h2 className="text-sm font-semibold text-zinc-200 uppercase tracking-wide">
-                                Histogram Percentile Profile (Quantile Lens)
-                            </h2>
-                        </div>
-
-                        <p className="text-xs text-zinc-400 leading-relaxed max-w-3xl">
-                            Select the interpolation profile used to calculate p50, p90, p95, and p99 response times. Standard profiling retains 23 cumulative duration boundaries to ensure zero client-side latency calculation drift.
-                        </p>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
-                            {profiles.length > 0 ? (
-                                profiles.map((p) => {
-                                    const isSelected = selectedProfile === p.name;
-                                    return (
-                                        <div
-                                            key={p.name}
-                                            onClick={() => canEdit && setSelectedProfile(p.name)}
-                                            className={cn(
-                                                "p-4 rounded-lg border transition-all relative",
-                                                isSelected
-                                                    ? "bg-[#48B982]/10 border-[#48B982]/60 shadow-sm"
-                                                    : "bg-[#0E1014] border-[#242932] hover:border-zinc-700",
-                                                canEdit ? "cursor-pointer" : "cursor-not-allowed opacity-75"
-                                            )}
-                                        >
-                                            <div className="flex items-center justify-between mb-1.5">
-                                                <span className="text-xs font-semibold text-zinc-200 capitalize">
-                                                    {p.name.replace('_', ' ')}
-                                                </span>
-                                                {isSelected && (
-                                                    <span className="flex items-center gap-1 text-[11px] text-[#48B982] font-semibold">
-                                                        <Check size={13} /> Active
-                                                    </span>
-                                                )}
-                                            </div>
-                                            <p className="text-[11px] text-zinc-400 leading-relaxed">
-                                                {p.description}
-                                            </p>
-                                            <div className="mt-3 text-[10px] font-mono text-zinc-500 border-t border-[#242932] pt-2">
-                                                Resolution: {p.bucketBounds?.length || 0} discrete bounds
-                                            </div>
-                                        </div>
-                                    );
-                                })
-                            ) : (
-                                <div className="p-4 rounded bg-[#0E1014] border border-[#242932] text-xs text-zinc-400 col-span-3">
-                                    Standard Profile (23 default cumulative histogram bounds)
-                                </div>
-                            )}
                         </div>
                     </div>
 

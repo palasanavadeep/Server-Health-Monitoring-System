@@ -136,23 +136,15 @@ export interface ApdexScore {
     frustrated: number;
 }
 
-export interface HistogramProfile {
-    name: string;
-    description: string;
-    bucketBounds: number[];
-}
-
 export interface TenantConfig {
     clientId: string;
     apdexThresholdMs: number;
-    histogramProfile: HistogramProfile;
     dataRetentionDays: number;
     dailyIngestQuota?: number | null;
 }
 
 export interface TenantConfigUpdate {
     apdexThresholdMs?: number;
-    histogramProfile?: string;
     dataRetentionDays?: number;
     dailyIngestQuota?: number | null;
 }
@@ -310,27 +302,11 @@ function normalizeApiKey(raw: Record<string, unknown> | null | undefined): ApiKe
     };
 }
 
-export function normalizeHistogramProfile(raw: any): HistogramProfile {
-    if (!raw) {
-        return {
-            name: 'standard',
-            description: '23-bucket general-purpose profile',
-            bucketBounds: [10, 25, 50, 75, 100, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 7500, 10000, 15000, 30000, 60000],
-        };
-    }
-    return {
-        name: raw.name || raw.profile_name || 'standard',
-        description: raw.description || '',
-        bucketBounds: raw.bucketBounds || raw.bucket_bounds || raw.profile_bounds || [],
-    };
-}
-
 export function normalizeTenantConfig(raw: any): TenantConfig {
     if (!raw) {
         return {
             clientId: '',
             apdexThresholdMs: 500,
-            histogramProfile: normalizeHistogramProfile(null),
             dataRetentionDays: 90,
             dailyIngestQuota: null,
         };
@@ -338,7 +314,6 @@ export function normalizeTenantConfig(raw: any): TenantConfig {
     return {
         clientId: raw.clientId || raw.client_id || '',
         apdexThresholdMs: raw.apdexThresholdMs ?? raw.apdex_threshold_ms ?? 500,
-        histogramProfile: normalizeHistogramProfile(raw.histogramProfile || raw.histogram_profile),
         dataRetentionDays: raw.dataRetentionDays ?? raw.data_retention_days ?? 90,
         dailyIngestQuota: raw.dailyIngestQuota !== undefined ? raw.dailyIngestQuota : (raw.daily_ingest_quota !== undefined ? raw.daily_ingest_quota : null),
     };
@@ -590,11 +565,6 @@ export const clientApi = {
         const response = await api.put('/client/config', data);
         const raw = response.data?.data ?? response.data;
         return normalizeTenantConfig(raw);
-    },
-    getHistogramProfiles: async (): Promise<HistogramProfile[]> => {
-        const response = await api.get('/admin/histogram-profiles');
-        const raw = response.data?.data ?? response.data ?? [];
-        return Array.isArray(raw) ? raw.map(normalizeHistogramProfile) : [];
     },
 };
 
