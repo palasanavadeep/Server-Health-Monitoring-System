@@ -1,9 +1,8 @@
-//! Metrics domain types shared between analytics ports and application services.
+//! Metrics domain types shared between analytics repositories and application services.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Overall statistics aggregated across all endpoints for a time range.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OverallStats {
     pub total_hits: i64,
@@ -13,7 +12,6 @@ pub struct OverallStats {
     pub unique_endpoints: i64,
 }
 
-/// Summary statistics for a single endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointStat {
     pub service_name: String,
@@ -24,7 +22,6 @@ pub struct EndpointStat {
     pub error_hits: i64,
 }
 
-/// One time-bucket row from a time-series query.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeSeriesEntry {
     pub service_name: String,
@@ -38,7 +35,6 @@ pub struct TimeSeriesEntry {
     pub time_bucket: DateTime<Utc>,
 }
 
-/// Full aggregated row for one endpoint, including computed performance metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiMetricsEntry {
     pub service_name: String,
@@ -52,7 +48,6 @@ pub struct ApiMetricsEntry {
     pub metrics: EndpointMetrics,
 }
 
-/// Health status of a service derived from Apdex and error rate.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceHealthStatus {
@@ -73,7 +68,6 @@ impl ServiceHealthStatus {
     }
 }
 
-/// Aggregated summary for a single service.
 #[derive(Debug, Clone)]
 pub struct ServiceSummary {
     pub service_name: String,
@@ -88,7 +82,6 @@ pub struct ServiceSummary {
     pub status_distribution: StatusDistribution,
 }
 
-/// Endpoint stat used in the service detail endpoint list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceEndpointStat {
     pub endpoint: String,
@@ -101,7 +94,6 @@ pub struct ServiceEndpointStat {
     pub error_rate: f64,
 }
 
-/// Performance metrics for a single endpoint aggregation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EndpointMetrics {
     pub percentiles: LatencyPercentiles,
@@ -110,7 +102,6 @@ pub struct EndpointMetrics {
     pub throughput_rpm: f64,
 }
 
-/// Latency percentile estimates (ms).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LatencyPercentiles {
     pub p50: f64,
@@ -120,7 +111,6 @@ pub struct LatencyPercentiles {
     pub p99: f64,
 }
 
-/// HTTP response status class distribution.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatusDistribution {
     pub status_1xx: i64,
@@ -130,7 +120,6 @@ pub struct StatusDistribution {
     pub status_5xx: i64,
 }
 
-/// Apdex (Application Performance Index) score and component counts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApdexScore {
     pub score: f64,
@@ -157,7 +146,6 @@ impl ApdexScore {
     }
 }
 
-/// HTTP status code class for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusClass {
     Status1xx,

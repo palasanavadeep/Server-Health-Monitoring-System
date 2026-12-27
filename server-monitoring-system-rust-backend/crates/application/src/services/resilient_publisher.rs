@@ -1,23 +1,22 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use domain::ingest::HitEvent;
+use domain::telemetry::ingest::HitEvent;
 use domain::DomainError;
 use resilience::{is_retryable, CircuitBreaker, RetryStrategy};
 
-use crate::ports::messaging::{EventPublisher, PublishOutcome};
+use crate::messaging::{DeadLetterPublisher, HitEventPublisher, PublishOutcome};
 
-/// Decorator wrapping any [`EventPublisher`] with circuit-breaker protection
-/// and exponential-backoff retries for transient broker errors.
-pub struct ResilientEventPublisher {
-    inner: Arc<dyn EventPublisher>,
+/// Wraps any `HitEventPublisher` with circuit-breaker protection and exponential backoff retries.
+pub struct ResilientHitPublisher {
+    inner: Arc<dyn HitEventPublisher>,
     circuit_breaker: Arc<CircuitBreaker>,
     retry_strategy: Arc<RetryStrategy>,
 }
 
-impl ResilientEventPublisher {
+impl ResilientHitPublisher {
     pub fn new(
-        inner: Arc<dyn EventPublisher>,
+        inner: Arc<dyn HitEventPublisher>,
         circuit_breaker: Arc<CircuitBreaker>,
         retry_strategy: Arc<RetryStrategy>,
     ) -> Self {
@@ -30,7 +29,7 @@ impl ResilientEventPublisher {
 }
 
 #[async_trait]
-impl EventPublisher for ResilientEventPublisher {
+impl HitEventPublisher for ResilientHitPublisher {
     async fn publish_hit(&self, event: &HitEvent) -> Result<PublishOutcome, DomainError> {
         if !self.circuit_breaker.allow_request() {
             tracing::warn!("Circuit breaker OPEN — rejecting publish_hit");
@@ -94,7 +93,25 @@ impl EventPublisher for ResilientEventPublisher {
             }
         }
     }
+}
 
+/// Wraps a `DeadLetterPublisher` with retry protection for transient broker failures.
+pub struct ResilientDeadLetterPublisher {
+    inner: Arc<dyn DeadLetterPublisher>,
+    retry_strategy: Arc<RetryStrategy>,
+}
+
+impl ResilientDeadLetterPublisher {
+    pub fn new(inner: Arc<dyn DeadLetterPublisher>, retry_strategy: Arc<RetryStrategy>) -> Self {
+        Self {
+            inner,
+            retry_strategy,
+        }
+    }
+}
+
+#[async_trait]
+impl DeadLetterPublisher for ResilientDeadLetterPublisher {
     async fn publish_dlq(
         &self,
         dlq_topic: &str,
@@ -102,8 +119,20 @@ impl EventPublisher for ResilientEventPublisher {
         payload: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<(), DomainError> {
-        self.inner
-            .publish_dlq(dlq_topic, key, payload, headers)
-            .await
+        let mut attempt = 0u32;
+        loop {
+            match self.inner.publish_dlq(dlq_topic, key, payload, headers).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if !is_retryable(&msg) || !self.retry_strategy.should_retry(attempt) {
+                        return Err(err);
+                    }
+                    tracing::warn!(attempt, error = %msg, "Retrying DLQ publish");
+                    self.retry_strategy.wait(attempt).await;
+                    attempt += 1;
+                }
+            }
+        }
     }
 }

@@ -1,9 +1,9 @@
-use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
+use actix_web::{web, HttpResponse};
 
-use domain::DomainError;
+use domain::{AuthPrincipal, ClientId, DomainError};
 
 use crate::error::domain_error_to_response;
-use crate::middleware::authenticate::AuthenticatedUser;
+use crate::middleware::authenticate::CurrentPrincipal;
 use crate::response::ResponseFormatter;
 use crate::state::HttpAppState;
 
@@ -23,6 +23,10 @@ pub struct EndpointListQuery {
     pub limit: Option<i64>,
     #[serde(rename = "clientId")]
     pub client_id: Option<String>,
+    #[serde(rename = "startTime")]
+    pub start_time: Option<String>,
+    #[serde(rename = "endTime")]
+    pub end_time: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -49,10 +53,6 @@ pub struct ServiceQuery {
     pub client_id: Option<String>,
     #[serde(rename = "serviceName")]
     pub service_name: Option<String>,
-}
-
-fn authenticated_user(req: &HttpRequest) -> Option<AuthenticatedUser> {
-    req.extensions().get::<AuthenticatedUser>().cloned()
 }
 
 fn parse_time_range(
@@ -93,47 +93,37 @@ fn parse_time_range(
     Ok((s, e))
 }
 
-fn resolve_client_id(
-    user: &AuthenticatedUser,
-    query_client_id: Option<&str>,
-) -> Result<Option<String>, DomainError> {
-    if !user.is_super_admin && !user.can_view_analytics {
-        return Err(DomainError::forbidden(
-            "Insufficient permissions to view analytics",
-        ));
-    }
-
-    if user.is_super_admin {
-        if let Some(cid) = query_client_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if uuid::Uuid::parse_str(cid).is_err() {
+fn resolve_optional_client_id(
+    principal: &AuthPrincipal,
+    raw_query_cid: Option<&str>,
+) -> Result<Option<ClientId>, DomainError> {
+    let requested = match raw_query_cid.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if principal.is_super_admin() && uuid::Uuid::parse_str(raw).is_err() {
                 return Err(DomainError::bad_request("Invalid clientId format"));
             }
-            Ok(Some(cid.to_string()))
-        } else {
-            Ok(None)
+            Some(ClientId::new(raw))
         }
-    } else {
-        let cid = user
-            .client_id
-            .as_ref()
-            .ok_or_else(|| DomainError::forbidden("Access denied: no client association"))?;
-        Ok(Some(cid.clone()))
-    }
+        None => None,
+    };
+
+    principal.resolve_analytics_scope(requested.as_ref())
+}
+
+fn resolve_required_client_id(
+    principal: &AuthPrincipal,
+    raw_query_cid: Option<&str>,
+) -> Result<ClientId, DomainError> {
+    resolve_optional_client_id(principal, raw_query_cid)?
+        .ok_or_else(|| DomainError::bad_request("clientId is required"))
 }
 
 pub async fn get_stats(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
+    CurrentPrincipal(principal): CurrentPrincipal,
     query: web::Query<TimeRangeQuery>,
 ) -> HttpResponse {
-    let user = match authenticated_user(&req) {
-        Some(u) => u,
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"))
-        }
-    };
-    let client_id = match resolve_client_id(&user, query.client_id.as_deref()) {
+    let client_id = match resolve_optional_client_id(&principal, query.client_id.as_deref()) {
         Ok(c) => c,
         Err(e) => return domain_error_to_response(&e),
     };
@@ -145,7 +135,7 @@ pub async fn get_stats(
 
     match state
         .analytics_service
-        .get_overall_stats(client_id.as_deref(), start, end)
+        .get_overall_stats(client_id.as_ref(), start, end)
         .await
     {
         Ok(stats) => HttpResponse::Ok().json(ResponseFormatter::ok(
@@ -158,17 +148,10 @@ pub async fn get_stats(
 
 pub async fn get_dashboard(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
+    CurrentPrincipal(principal): CurrentPrincipal,
     query: web::Query<TimeRangeQuery>,
 ) -> HttpResponse {
-    let user = match authenticated_user(&req) {
-        Some(u) => u,
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"))
-        }
-    };
-    let client_id = match resolve_client_id(&user, query.client_id.as_deref()) {
+    let client_id = match resolve_optional_client_id(&principal, query.client_id.as_deref()) {
         Ok(c) => c,
         Err(e) => return domain_error_to_response(&e),
     };
@@ -180,7 +163,7 @@ pub async fn get_dashboard(
 
     let dashboard = state
         .analytics_service
-        .get_dashboard(client_id.as_deref(), start, end)
+        .get_dashboard(client_id.as_ref(), start, end)
         .await;
 
     HttpResponse::Ok().json(ResponseFormatter::ok(
@@ -191,27 +174,19 @@ pub async fn get_dashboard(
 
 pub async fn get_endpoint_list(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
+    CurrentPrincipal(principal): CurrentPrincipal,
     query: web::Query<EndpointListQuery>,
 ) -> HttpResponse {
-    let user = match authenticated_user(&req) {
-        Some(u) => u,
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"))
-        }
-    };
-    let client_id = match resolve_client_id(&user, query.client_id.as_deref()) {
-        Ok(c) => c,
+    let client_id = match resolve_required_client_id(&principal, query.client_id.as_deref()) {
+        Ok(id) => id,
         Err(e) => return domain_error_to_response(&e),
     };
-    let client_id = match client_id {
-        Some(id) => id,
-        None => {
-            return HttpResponse::BadRequest()
-                .json(ResponseFormatter::bad_request("clientId is required", None))
-        }
-    };
+
+    let (start, end) =
+        match parse_time_range(query.start_time.as_deref(), query.end_time.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return domain_error_to_response(&e),
+        };
 
     let page = query.page.unwrap_or(1);
     let limit = query.limit.unwrap_or(10);
@@ -223,7 +198,7 @@ pub async fn get_endpoint_list(
 
     match state
         .analytics_service
-        .get_endpoint_metrics_page(&client_id, &tenant_config, page, limit)
+        .get_endpoint_metrics_page(&client_id, &tenant_config, start, end, page, limit)
         .await
     {
         Ok((items, total, current_page, page_limit)) => HttpResponse::Ok()
@@ -234,26 +209,12 @@ pub async fn get_endpoint_list(
 
 pub async fn get_endpoint_metrics(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
+    CurrentPrincipal(principal): CurrentPrincipal,
     query: web::Query<EndpointMetricsQuery>,
 ) -> HttpResponse {
-    let user = match authenticated_user(&req) {
-        Some(u) => u,
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"))
-        }
-    };
-    let client_id = match resolve_client_id(&user, query.client_id.as_deref()) {
-        Ok(c) => c,
+    let client_id = match resolve_required_client_id(&principal, query.client_id.as_deref()) {
+        Ok(id) => id,
         Err(e) => return domain_error_to_response(&e),
-    };
-    let client_id = match client_id {
-        Some(id) => id,
-        None => {
-            return HttpResponse::BadRequest()
-                .json(ResponseFormatter::bad_request("clientId is required", None))
-        }
     };
     let (start, end) =
         match parse_time_range(query.start_time.as_deref(), query.end_time.as_deref()) {
@@ -289,26 +250,12 @@ pub async fn get_endpoint_metrics(
 
 pub async fn get_services(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
+    CurrentPrincipal(principal): CurrentPrincipal,
     query: web::Query<ServiceQuery>,
 ) -> HttpResponse {
-    let user = match authenticated_user(&req) {
-        Some(u) => u,
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"))
-        }
-    };
-    let client_id = match resolve_client_id(&user, query.client_id.as_deref()) {
-        Ok(c) => c,
+    let client_id = match resolve_required_client_id(&principal, query.client_id.as_deref()) {
+        Ok(id) => id,
         Err(e) => return domain_error_to_response(&e),
-    };
-    let client_id = match client_id {
-        Some(id) => id,
-        None => {
-            return HttpResponse::BadRequest()
-                .json(ResponseFormatter::bad_request("clientId is required", None))
-        }
     };
     let (start, end) =
         match parse_time_range(query.start_time.as_deref(), query.end_time.as_deref()) {

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use domain::metrics::{
+use domain::telemetry::metrics::{
     ApdexScore, LatencyPercentiles, ServiceHealthStatus, StatusDistribution,
 };
 

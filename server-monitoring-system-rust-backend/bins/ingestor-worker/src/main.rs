@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use application::config::IngestWorkerConfig;
-use application::ports::analytics::AnalyticsBatchWriter;
-use application::ports::messaging::{EventBatchConsumer, EventPublisher};
+use application::messaging::{DeadLetterPublisher, EventBatchConsumer};
+use application::repositories::AnalyticsWriter;
+use application::services::resilient_publisher::ResilientDeadLetterPublisher;
 use application::workers::ingest_batch_worker::BatchIngestWorker;
 use infra_clickhouse::{create_clickhouse_client, ClickHouseAnalyticsWriter};
 use infra_kafka::{KafkaBatchConsumer, KafkaEventPublisher};
@@ -31,25 +33,26 @@ async fn main() {
     );
 
     let mut attempt = 0u32;
-    let (consumer, dlq_publisher): (Box<dyn EventBatchConsumer>, Arc<dyn EventPublisher>) = loop {
-        match (
-            KafkaBatchConsumer::new(&config.kafka),
-            KafkaEventPublisher::new(&config.kafka),
-        ) {
-            (Ok(c), Ok(p)) => break (Box::new(c), Arc::new(p)),
-            (Err(e), _) | (_, Err(e)) => {
-                attempt += 1;
-                tracing::error!(attempt, error = %e, "Failed to initialize Kafka worker clients");
-                if !startup_retry.should_retry(attempt) {
-                    std::process::exit(1);
+    let (consumer, raw_dlq_publisher): (Box<dyn EventBatchConsumer>, Arc<dyn DeadLetterPublisher>) =
+        loop {
+            match (
+                KafkaBatchConsumer::new(&config.kafka),
+                KafkaEventPublisher::new(&config.kafka),
+            ) {
+                (Ok(c), Ok(p)) => break (Box::new(c), Arc::new(p)),
+                (Err(e), _) | (_, Err(e)) => {
+                    attempt += 1;
+                    tracing::error!(attempt, error = %e, "Failed to initialize Kafka worker clients");
+                    if !startup_retry.should_retry(attempt) {
+                        std::process::exit(1);
+                    }
+                    startup_retry.wait(attempt - 1).await;
                 }
-                startup_retry.wait(attempt - 1).await;
             }
-        }
-    };
+        };
 
     let ch_client = create_clickhouse_client(&config.clickhouse);
-    let writer: Arc<dyn AnalyticsBatchWriter> = Arc::new(ClickHouseAnalyticsWriter::new(ch_client));
+    let writer: Arc<dyn AnalyticsWriter> = Arc::new(ClickHouseAnalyticsWriter::new(ch_client));
 
     let circuit_breaker = Arc::new(CircuitBreaker::new(
         config.resilience.cb_failure_threshold,
@@ -62,8 +65,10 @@ async fn main() {
         config.resilience.retry_max_delay_ms,
         config.resilience.retry_jitter_factor,
     ));
+    let dlq_publisher: Arc<dyn DeadLetterPublisher> =
+        Arc::new(ResilientDeadLetterPublisher::new(raw_dlq_publisher, retry_strategy.clone()));
 
-    let worker = Arc::new(BatchIngestWorker::new(
+    let worker = BatchIngestWorker::new(
         consumer,
         dlq_publisher,
         writer,
@@ -72,20 +77,38 @@ async fn main() {
         config.kafka.dlq_topic.clone(),
         config.batch_max_size,
         config.batch_flush_interval_ms,
-    ));
+    );
 
-    let worker_run = worker.clone();
-    let handle = tokio::spawn(async move {
-        worker_run.run().await;
+    let shutdown = worker.shutdown_handle();
+    let stats = worker.stats();
+    let stats_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _ = stats_shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let (batches, written, dlq_ok, dlq_err, retries) = stats.snapshot();
+                    tracing::info!(
+                        batches_committed = batches,
+                        events_written = written,
+                        dlq_routed = dlq_ok,
+                        dlq_failures = dlq_err,
+                        write_retries = retries,
+                        "ingestor-worker heartbeat"
+                    );
+                }
+            }
+        }
     });
 
-    tokio::signal::ctrl_c()
-        .await
-        .expect("Failed to listen for ctrl+c");
-    tracing::info!("Shutdown signal received — draining ingestor-worker");
-    worker.stop();
+    let handle = tokio::spawn(worker.run());
 
-    let drain_timeout = tokio::time::Duration::from_secs(config.graceful_shutdown_secs);
+    application::shutdown::wait_for_signal().await;
+    tracing::info!("Shutdown signal received — draining ingestor-worker");
+    shutdown.cancel();
+
+    let drain_timeout = Duration::from_secs(config.graceful_shutdown_secs);
     if tokio::time::timeout(drain_timeout, handle).await.is_err() {
         tracing::warn!("ingestor-worker did not drain within timeout");
     }

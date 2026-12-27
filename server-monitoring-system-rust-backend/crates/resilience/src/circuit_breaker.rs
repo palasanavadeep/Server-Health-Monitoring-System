@@ -1,7 +1,7 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// Circuit breaker states following the standard pattern.
+/// Circuit breaker states following the standard Closed -> Open -> HalfOpen state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitState {
     Closed,
@@ -9,49 +9,57 @@ pub enum CircuitState {
     HalfOpen,
 }
 
-/// Thread-safe circuit breaker implementing Closed -> Open -> HalfOpen -> Closed.
+struct BreakerInner {
+    state: CircuitState,
+    failure_count: u32,
+    success_count: u32,
+    half_open_admitted: u32,
+    opened_at: Option<Instant>,
+}
+
+/// Thread-safe, monotonic-clock circuit breaker resilient to mutex poisoning.
 pub struct CircuitBreaker {
-    state: std::sync::Mutex<CircuitState>,
-    failure_count: AtomicU32,
-    success_count: AtomicU32,
+    inner: Mutex<BreakerInner>,
     failure_threshold: u32,
-    cooldown_ms: u64,
+    cooldown: Duration,
     half_open_max_attempts: u32,
-    last_failure_time: AtomicU64,
 }
 
 impl CircuitBreaker {
     pub fn new(failure_threshold: u32, cooldown_ms: u64, half_open_max_attempts: u32) -> Self {
         Self {
-            state: std::sync::Mutex::new(CircuitState::Closed),
-            failure_count: AtomicU32::new(0),
-            success_count: AtomicU32::new(0),
-            failure_threshold,
-            cooldown_ms,
-            half_open_max_attempts,
-            last_failure_time: AtomicU64::new(0),
+            inner: Mutex::new(BreakerInner {
+                state: CircuitState::Closed,
+                failure_count: 0,
+                success_count: 0,
+                half_open_admitted: 0,
+                opened_at: None,
+            }),
+            failure_threshold: failure_threshold.max(1),
+            cooldown: Duration::from_millis(cooldown_ms),
+            half_open_max_attempts: half_open_max_attempts.max(1),
         }
     }
 
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, BreakerInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn allow_request(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut inner = self.lock_inner();
 
-        match *state {
+        match inner.state {
             CircuitState::Closed => true,
             CircuitState::Open => {
-                let now = Self::now_ms();
-                let last_failure = self.last_failure_time.load(Ordering::Relaxed);
+                let elapsed = inner
+                    .opened_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or(self.cooldown);
 
-                if now.saturating_sub(last_failure) >= self.cooldown_ms {
-                    *state = CircuitState::HalfOpen;
-                    self.success_count.store(0, Ordering::Relaxed);
+                if elapsed >= self.cooldown {
+                    inner.state = CircuitState::HalfOpen;
+                    inner.success_count = 0;
+                    inner.half_open_admitted = 1;
                     tracing::info!("Circuit breaker: OPEN -> HALF_OPEN");
                     true
                 } else {
@@ -59,62 +67,72 @@ impl CircuitBreaker {
                 }
             }
             CircuitState::HalfOpen => {
-                let success = self.success_count.load(Ordering::Relaxed);
-                success < self.half_open_max_attempts
+                if inner.half_open_admitted < self.half_open_max_attempts {
+                    inner.half_open_admitted += 1;
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
 
     pub fn on_success(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut inner = self.lock_inner();
 
-        match *state {
+        match inner.state {
             CircuitState::HalfOpen => {
-                let count = self.success_count.fetch_add(1, Ordering::Relaxed) + 1;
-                if count >= self.half_open_max_attempts {
-                    *state = CircuitState::Closed;
-                    self.failure_count.store(0, Ordering::Relaxed);
-                    self.success_count.store(0, Ordering::Relaxed);
+                inner.success_count += 1;
+                if inner.success_count >= self.half_open_max_attempts {
+                    inner.state = CircuitState::Closed;
+                    inner.failure_count = 0;
+                    inner.success_count = 0;
+                    inner.half_open_admitted = 0;
+                    inner.opened_at = None;
                     tracing::info!("Circuit breaker: HALF_OPEN -> CLOSED");
                 }
             }
             CircuitState::Closed => {
-                self.failure_count.store(0, Ordering::Relaxed);
+                inner.failure_count = 0;
             }
             CircuitState::Open => {}
         }
     }
 
     pub fn on_failure(&self) {
-        let mut state = self.state.lock().unwrap();
-        self.last_failure_time
-            .store(Self::now_ms(), Ordering::Relaxed);
+        let mut inner = self.lock_inner();
 
-        match *state {
+        match inner.state {
             CircuitState::Closed => {
-                let count = self.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
-                if count >= self.failure_threshold {
-                    *state = CircuitState::Open;
-                    tracing::warn!("Circuit breaker: CLOSED -> OPEN (failures: {})", count);
+                inner.failure_count += 1;
+                if inner.failure_count >= self.failure_threshold {
+                    inner.state = CircuitState::Open;
+                    inner.opened_at = Some(Instant::now());
+                    tracing::warn!(
+                        failures = inner.failure_count,
+                        "Circuit breaker: CLOSED -> OPEN"
+                    );
                 }
             }
             CircuitState::HalfOpen => {
-                *state = CircuitState::Open;
-                self.success_count.store(0, Ordering::Relaxed);
+                inner.state = CircuitState::Open;
+                inner.success_count = 0;
+                inner.half_open_admitted = 0;
+                inner.opened_at = Some(Instant::now());
                 tracing::warn!("Circuit breaker: HALF_OPEN -> OPEN");
             }
-            CircuitState::Open => {}
+            CircuitState::Open => {
+                inner.opened_at = Some(Instant::now());
+            }
         }
     }
 
     pub fn get_state(&self) -> CircuitState {
-        *self.state.lock().unwrap()
+        self.lock_inner().state
     }
 
     pub fn get_stats(&self) -> (CircuitState, u32, u32) {
-        let state = *self.state.lock().unwrap();
-        let failures = self.failure_count.load(Ordering::Relaxed);
-        let successes = self.success_count.load(Ordering::Relaxed);
-        (state, failures, successes)
+        let inner = self.lock_inner();
+        (inner.state, inner.failure_count, inner.success_count)
     }
 }

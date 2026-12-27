@@ -1,4 +1,4 @@
--- Control Plane OLTP Schema (PostgreSQL 15+)
+-- Control Plane Schema (PostgreSQL 15+)
 -- Manages: clients, users, api_keys, and per-tenant configuration (Option 2B).
 -- Analytics & raw hit event logs live in ClickHouse.
 
@@ -39,13 +39,15 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
 CREATE INDEX IF NOT EXISTS idx_users_client_id ON users (client_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_single_super_admin ON users ((1)) WHERE role = 'super_admin';
 
 -- ── api_keys ─────────────────────────────────────────────────────────────────
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id          UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
     key_id      VARCHAR(64)  NOT NULL UNIQUE,
-    key_value   VARCHAR(128) NOT NULL UNIQUE,
+    key_hash    VARCHAR(64)  NOT NULL UNIQUE,
+    key_value   VARCHAR(128) NOT NULL,
     client_id   UUID         NOT NULL REFERENCES clients (id) ON DELETE CASCADE,
     name        VARCHAR(255) NOT NULL,
     description TEXT,
@@ -59,7 +61,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
     updated_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_api_keys_key_value ON api_keys (key_value) WHERE is_active = TRUE;
+CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash ON api_keys (key_hash) WHERE is_active = TRUE;
 CREATE INDEX IF NOT EXISTS idx_api_keys_client_id ON api_keys (client_id);
 
 -- ── client_metric_config ─────────────────────────────────────────────────────

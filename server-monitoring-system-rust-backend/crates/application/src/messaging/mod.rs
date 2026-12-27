@@ -2,23 +2,30 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use domain::ingest::HitEvent;
+use domain::telemetry::ingest::HitEvent;
 use domain::DomainError;
 
-/// Outcome of publishing a single ingest event.
+/// Outcome of publishing a single telemetry hit event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishOutcome {
     Published,
     RejectedCircuitOpen,
 }
 
-/// Port for publishing events to the message broker (Kafka, RabbitMQ, NATS, etc.).
+/// Publishes validated telemetry hit events to the streaming broker.
 #[async_trait]
-pub trait EventPublisher: Send + Sync {
+pub trait HitEventPublisher: Send + Sync {
     async fn publish_hit(&self, event: &HitEvent) -> Result<PublishOutcome, DomainError>;
 
-    async fn publish_batch(&self, events: &[HitEvent]) -> Result<Vec<Result<(), DomainError>>, DomainError>;
+    async fn publish_batch(
+        &self,
+        events: &[HitEvent],
+    ) -> Result<Vec<Result<(), DomainError>>, DomainError>;
+}
 
+/// Routes malformed or permanently unprocessable messages to a Dead Letter Queue.
+#[async_trait]
+pub trait DeadLetterPublisher: Send + Sync {
     async fn publish_dlq(
         &self,
         dlq_topic: &str,
@@ -28,7 +35,7 @@ pub trait EventPublisher: Send + Sync {
     ) -> Result<(), DomainError>;
 }
 
-/// Broker-agnostic envelope for a consumed message.
+/// Broker-agnostic envelope representing a consumed stream message.
 #[derive(Debug, Clone)]
 pub struct ConsumedMessage {
     pub topic: String,
@@ -39,16 +46,14 @@ pub struct ConsumedMessage {
     pub headers: HashMap<String, String>,
 }
 
-/// Port for consuming event batches from a partitioned/queued message broker.
+/// Consumes micro-batches of events and acknowledges durable persistence.
 #[async_trait]
 pub trait EventBatchConsumer: Send {
-    /// Poll up to `max_messages` waiting at most `max_wait`.
     async fn poll_batch(
         &mut self,
         max_messages: usize,
         max_wait: Duration,
     ) -> Result<Vec<ConsumedMessage>, DomainError>;
 
-    /// Commit offsets / acknowledge durable processing of a batch.
     async fn commit_batch(&mut self, messages: &[ConsumedMessage]) -> Result<(), DomainError>;
 }

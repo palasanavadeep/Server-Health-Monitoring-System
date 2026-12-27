@@ -7,8 +7,8 @@ pub fn init_telemetry(service_name: &str, environment: &str) {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
 
     std::fs::create_dir_all("logs").ok();
-    let error_file = rolling::never("logs", "error.log");
-    let combined_file = rolling::never("logs", "combined.log");
+    let error_file = rolling::daily("logs", "error.log");
+    let combined_file = rolling::daily("logs", "combined.log");
 
     let error_layer = fmt::layer()
         .json()

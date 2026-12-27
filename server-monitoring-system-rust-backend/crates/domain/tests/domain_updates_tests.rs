@@ -1,4 +1,4 @@
-use domain::updates::{ApiKeyUpdate, UserProfileUpdate};
+use domain::entities::{ApiKeyUpdate, UserProfileUpdate};
 
 #[test]
 fn user_profile_update_empty_by_default() {

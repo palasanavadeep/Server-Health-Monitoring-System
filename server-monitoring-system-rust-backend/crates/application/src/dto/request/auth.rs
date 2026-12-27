@@ -39,9 +39,11 @@ pub struct LoginRequest {
     pub password: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProfileRequest {
+    #[validate(length(min = 3, message = "Username must be at least 3 characters long"))]
     pub username: Option<String>,
+    #[validate(email(message = "Please provide a valid email"))]
     pub email: Option<String>,
 }

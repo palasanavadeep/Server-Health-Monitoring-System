@@ -3,55 +3,56 @@ use std::sync::Arc;
 use chrono::Utc;
 use uuid::Uuid;
 
-use domain::ingest::{HitEvent, HitEventData};
-use domain::tenant_config::TenantConfig;
+use domain::config::TenantConfig;
+use domain::telemetry::ingest::{HitEvent, HitEventData, IngestContext};
 use domain::DomainError;
 
+use crate::cache::{QuotaCheckResult, QuotaTracker};
 use crate::dto::request::ingest::IngestHitRequest;
 use crate::dto::response::ingest::{
     BatchEventError, BatchIngestResponse, IngestResponse, IngestStatus,
 };
-use crate::ports::cache::{QuotaCheckResult, QuotaTrackerPort};
-use crate::ports::messaging::{EventPublisher, PublishOutcome};
+use crate::messaging::{HitEventPublisher, PublishOutcome};
 
 pub struct IngestService {
-    producer: Arc<dyn EventPublisher>,
-    quota_tracker: Arc<dyn QuotaTrackerPort>,
+    publisher: Arc<dyn HitEventPublisher>,
+    quota_tracker: Arc<dyn QuotaTracker>,
 }
 
 impl IngestService {
     pub fn new(
-        producer: Arc<dyn EventPublisher>,
-        quota_tracker: Arc<dyn QuotaTrackerPort>,
+        publisher: Arc<dyn HitEventPublisher>,
+        quota_tracker: Arc<dyn QuotaTracker>,
     ) -> Self {
         Self {
-            producer,
+            publisher,
             quota_tracker,
         }
     }
 
     #[tracing::instrument(
-        skip(self, tenant_config),
-        fields(service_name = %req.service_name, endpoint = %req.endpoint)
+        skip(self, context, tenant_config),
+        fields(client_id = %context.client_id, service_name = %req.service_name, endpoint = %req.endpoint)
     )]
     pub async fn ingest_hit(
         &self,
         req: IngestHitRequest,
+        context: &IngestContext,
         tenant_config: &TenantConfig,
     ) -> Result<IngestResponse, DomainError> {
-        self.validate(&req)?;
+        Self::validate(&req, context)?;
 
         if let QuotaCheckResult::Exceeded { count, limit } = self
             .quota_tracker
-            .check_and_increment(&req.client_id, tenant_config.daily_ingest_quota, 1)
+            .check_and_increment(&context.client_id, tenant_config.daily_ingest_quota, 1)
             .await?
         {
-            tracing::warn!(client_id = %req.client_id, count, limit, "Daily ingest quota exceeded");
+            tracing::warn!(client_id = %context.client_id, count, limit, "Daily ingest quota exceeded");
             return Ok(IngestResponse::quota_exceeded(count, limit));
         }
 
-        let (event_id, now, envelope) = Self::build_envelope(req);
-        match self.producer.publish_hit(&envelope).await {
+        let (event_id, now, envelope) = Self::build_envelope(req, context);
+        match self.publisher.publish_hit(&envelope).await {
             Ok(PublishOutcome::Published) => Ok(IngestResponse {
                 event_id,
                 status: IngestStatus::Queued,
@@ -74,6 +75,7 @@ impl IngestService {
     pub async fn ingest_batch(
         &self,
         events: Vec<IngestHitRequest>,
+        context: &IngestContext,
         tenant_config: &TenantConfig,
         max_batch_size: usize,
     ) -> Result<BatchIngestResponse, DomainError> {
@@ -89,31 +91,20 @@ impl IngestService {
             )));
         }
 
-        let batch_size = events.len() as i64;
-        let client_id = events.first().map(|e| e.client_id.as_str()).unwrap_or("");
-
-        if let QuotaCheckResult::Exceeded { count, limit } = self
-            .quota_tracker
-            .check_and_increment(client_id, tenant_config.daily_ingest_quota, batch_size)
-            .await?
-        {
-            return Ok(BatchIngestResponse::quota_exceeded(count, limit));
-        }
-
         let total = events.len();
         let mut valid_indices = Vec::with_capacity(total);
         let mut envelopes = Vec::with_capacity(total);
         let mut rejected = Vec::new();
 
         for (index, req) in events.into_iter().enumerate() {
-            if let Err(e) = self.validate(&req) {
+            if let Err(e) = Self::validate(&req, context) {
                 rejected.push(BatchEventError {
                     index,
                     reason: e.to_string(),
                 });
                 continue;
             }
-            let (_, _, envelope) = Self::build_envelope(req);
+            let (_, _, envelope) = Self::build_envelope(req, context);
             valid_indices.push(index);
             envelopes.push(envelope);
         }
@@ -126,7 +117,20 @@ impl IngestService {
             });
         }
 
-        let results = self.producer.publish_batch(&envelopes).await?;
+        // Charge quota only after validation so malformed events never exhaust daily limits.
+        if let QuotaCheckResult::Exceeded { count, limit } = self
+            .quota_tracker
+            .check_and_increment(
+                &context.client_id,
+                tenant_config.daily_ingest_quota,
+                envelopes.len() as i64,
+            )
+            .await?
+        {
+            return Ok(BatchIngestResponse::quota_exceeded(count, limit));
+        }
+
+        let results = self.publisher.publish_batch(&envelopes).await?;
         let mut accepted = 0usize;
         for (idx, res) in valid_indices.into_iter().zip(results.into_iter()) {
             match res {
@@ -145,20 +149,23 @@ impl IngestService {
         })
     }
 
-    fn validate(&self, req: &IngestHitRequest) -> Result<(), DomainError> {
+    fn validate(req: &IngestHitRequest, context: &IngestContext) -> Result<(), DomainError> {
         if req.service_name.trim().is_empty() {
             return Err(DomainError::bad_request("serviceName is required"));
         }
         if req.endpoint.trim().is_empty() {
             return Err(DomainError::bad_request("endpoint is required"));
         }
-        if req.client_id.trim().is_empty() {
+        if context.client_id.is_empty() {
             return Err(DomainError::bad_request("clientId is required"));
         }
 
         const VALID_METHODS: &[&str] =
             &["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"];
-        if !VALID_METHODS.contains(&req.method.to_uppercase().as_str()) {
+        if !VALID_METHODS
+            .iter()
+            .any(|m| req.method.eq_ignore_ascii_case(m))
+        {
             return Err(DomainError::bad_request(format!(
                 "Invalid HTTP method: {}",
                 req.method
@@ -182,7 +189,10 @@ impl IngestService {
         Ok(())
     }
 
-    fn build_envelope(req: IngestHitRequest) -> (String, chrono::DateTime<Utc>, HitEvent) {
+    fn build_envelope(
+        req: IngestHitRequest,
+        context: &IngestContext,
+    ) -> (String, chrono::DateTime<Utc>, HitEvent) {
         let event_id = Uuid::new_v4().to_string();
         let now = Utc::now();
 
@@ -193,13 +203,17 @@ impl IngestService {
                 timestamp: now,
                 service_name: req.service_name,
                 endpoint: req.endpoint,
-                method: req.method.to_uppercase(),
+                method: req.method.to_ascii_uppercase(),
                 status_code: req.status_code,
                 latency_ms: req.latency_ms,
-                client_id: req.client_id,
-                api_key_id: req.api_key_id,
-                ip: req.ip.unwrap_or_else(|| "unknown".to_string()),
-                user_agent: req.user_agent.unwrap_or_default(),
+                client_id: context.client_id.clone(),
+                api_key_id: context.api_key_id.clone(),
+                ip: if context.ip.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    context.ip.clone()
+                },
+                user_agent: context.user_agent.clone(),
             },
             published_at: now,
             attempt: 1,

@@ -7,8 +7,8 @@ use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 
 use application::config::KafkaConfig;
-use application::ports::messaging::{EventPublisher, PublishOutcome};
-use domain::ingest::HitEvent;
+use application::messaging::{DeadLetterPublisher, HitEventPublisher, PublishOutcome};
+use domain::telemetry::ingest::HitEvent;
 use domain::DomainError;
 
 pub struct KafkaEventPublisher {
@@ -45,7 +45,7 @@ impl KafkaEventPublisher {
 }
 
 #[async_trait]
-impl EventPublisher for KafkaEventPublisher {
+impl HitEventPublisher for KafkaEventPublisher {
     async fn publish_hit(&self, event: &HitEvent) -> Result<PublishOutcome, DomainError> {
         let payload = serde_json::to_vec(event)
             .map_err(|e| DomainError::internal(format!("Serialize HitEvent: {e}")))?;
@@ -60,8 +60,9 @@ impl EventPublisher for KafkaEventPublisher {
                 value: Some(event.event_type.as_str()),
             });
 
+        let shard_key = format!("{}:{}", event.data.client_id.as_str(), event.data.service_name);
         let record = FutureRecord::to(&self.topic)
-            .key(event.data.client_id.as_str())
+            .key(shard_key.as_str())
             .payload(&payload)
             .headers(headers);
 
@@ -81,7 +82,9 @@ impl EventPublisher for KafkaEventPublisher {
         for event in events {
             let bytes = serde_json::to_vec(event)
                 .map_err(|e| DomainError::internal(format!("Serialize HitEvent: {e}")))?;
-            serialized.push((event.data.client_id.as_str(), event.data.event_id.as_str(), bytes));
+            let shard_key =
+                format!("{}:{}", event.data.client_id.as_str(), event.data.service_name);
+            serialized.push((shard_key, event.data.event_id.as_str(), bytes));
         }
 
         let futures = serialized.iter().map(|(key, event_id, payload)| {
@@ -90,7 +93,7 @@ impl EventPublisher for KafkaEventPublisher {
                 value: Some(*event_id),
             });
             let record = FutureRecord::to(&self.topic)
-                .key(*key)
+                .key(key.as_str())
                 .payload(payload.as_slice())
                 .headers(headers);
             self.producer.send(record, self.request_timeout)
@@ -105,7 +108,10 @@ impl EventPublisher for KafkaEventPublisher {
             })
             .collect())
     }
+}
 
+#[async_trait]
+impl DeadLetterPublisher for KafkaEventPublisher {
     async fn publish_dlq(
         &self,
         dlq_topic: &str,

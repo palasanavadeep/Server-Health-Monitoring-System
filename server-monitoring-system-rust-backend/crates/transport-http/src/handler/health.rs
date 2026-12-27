@@ -9,12 +9,12 @@ use crate::state::HttpAppState;
 pub async fn health(state: web::Data<HttpAppState>) -> HttpResponse {
     let (cb_state, cb_failures, cb_successes) = state.circuit_breaker.get_stats();
 
-    let probe_results = join_all(state.health_probes.iter().map(|p| p.check())).await;
+    let check_results = join_all(state.health_checks.iter().map(|c| c.check())).await;
 
     let mut all_healthy = cb_state == CircuitState::Closed;
     let mut components = Map::new();
 
-    for res in probe_results {
+    for res in check_results {
         if !res.healthy {
             all_healthy = false;
         }
@@ -30,7 +30,7 @@ pub async fn health(state: web::Data<HttpAppState>) -> HttpResponse {
         }),
     );
 
-    HttpResponse::Ok().json(serde_json::json!({
+    let payload = serde_json::json!({
         "status": if all_healthy { "healthy" } else { "degraded" },
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "uptime": std::time::SystemTime::now()
@@ -38,7 +38,13 @@ pub async fn health(state: web::Data<HttpAppState>) -> HttpResponse {
             .unwrap_or_default()
             .as_secs(),
         "components": components
-    }))
+    });
+
+    if all_healthy {
+        HttpResponse::Ok().json(payload)
+    } else {
+        HttpResponse::ServiceUnavailable().json(payload)
+    }
 }
 
 pub async fn root() -> HttpResponse {

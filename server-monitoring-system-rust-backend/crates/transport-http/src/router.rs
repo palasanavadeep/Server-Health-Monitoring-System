@@ -4,6 +4,7 @@ use application::config::ApiServerConfig;
 
 use crate::handler::{analytics, auth, client, health, ingest};
 use crate::middleware::authenticate::Authenticate;
+use crate::middleware::rate_limit::RateLimit;
 
 pub fn configure(cfg: &mut web::ServiceConfig, config: &ApiServerConfig) {
     cfg.route("/health", web::get().to(health::health))
@@ -14,6 +15,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, config: &ApiServerConfig) {
 
     cfg.service(
         web::scope("/api/auth")
+            .wrap(RateLimit::new(&config.rate_limit))
             .route(
                 "/onboard-super-admin",
                 web::post().to(auth::onboard_super_admin),
@@ -39,6 +41,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, config: &ApiServerConfig) {
 
     cfg.service(
         web::scope("/api/analytics")
+            .wrap(RateLimit::new(&config.rate_limit))
             .wrap(Authenticate::new(config))
             .route("/stats", web::get().to(analytics::get_stats))
             .route("/dashboard", web::get().to(analytics::get_dashboard))
@@ -49,6 +52,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, config: &ApiServerConfig) {
 
     cfg.service(
         web::scope("/api")
+            .wrap(RateLimit::new(&config.rate_limit))
             .wrap(Authenticate::new(config))
             .route("/admin/clients", web::get().to(client::get_all_clients))
             .route(

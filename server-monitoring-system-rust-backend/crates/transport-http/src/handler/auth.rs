@@ -1,30 +1,25 @@
 use actix_web::{
     cookie::{time::Duration as CookieDuration, Cookie, SameSite},
-    web, HttpMessage, HttpRequest, HttpResponse,
+    web, HttpResponse,
 };
-use validator::Validate;
 
 use application::dto::request::auth::{
     LoginRequest, OnboardSuperAdminRequest, RegisterRequest, UpdateProfileRequest,
 };
-use domain::role::Role;
-use domain::updates::UserProfileUpdate;
+use domain::entities::UserProfileUpdate;
+use domain::security::Role;
+use domain::UserId;
 
 use crate::error::domain_error_to_response;
-use crate::middleware::authenticate::AuthenticatedUser;
+use crate::extractors::ValidatedJson;
+use crate::middleware::authenticate::CurrentPrincipal;
 use crate::response::ResponseFormatter;
 use crate::state::HttpAppState;
 
 pub async fn onboard_super_admin(
     state: web::Data<HttpAppState>,
-    body: web::Json<OnboardSuperAdminRequest>,
+    ValidatedJson(body): ValidatedJson<OnboardSuperAdminRequest>,
 ) -> HttpResponse {
-    if let Err(e) = body.validate() {
-        return HttpResponse::BadRequest().json(ResponseFormatter::validation_error(Some(
-            serde_json::to_value(e.to_string()).unwrap(),
-        )));
-    }
-
     match state
         .auth_service
         .onboard_super_admin(&body.username, &body.email, &body.password)
@@ -40,32 +35,14 @@ pub async fn onboard_super_admin(
 
 pub async fn register(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
-    body: web::Json<RegisterRequest>,
+    CurrentPrincipal(principal): CurrentPrincipal,
+    ValidatedJson(body): ValidatedJson<RegisterRequest>,
 ) -> HttpResponse {
-    if let Err(e) = body.validate() {
-        return HttpResponse::BadRequest().json(ResponseFormatter::validation_error(Some(
-            serde_json::to_value(e.to_string()).unwrap(),
-        )));
-    }
-
-    let user = match req.extensions().get::<AuthenticatedUser>() {
-        Some(u) => u.clone(),
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"));
-        }
-    };
-
-    if user.role != Role::SuperAdmin.as_str() {
-        return HttpResponse::Forbidden().json(ResponseFormatter::forbidden("Access denied"));
-    }
-
     let role = body.role.as_deref().unwrap_or(Role::ClientViewer.as_str());
 
     match state
         .auth_service
-        .register(&body.username, &body.email, &body.password, role)
+        .register(&principal, &body.username, &body.email, &body.password, role)
         .await
     {
         Ok(user) => HttpResponse::Created().json(ResponseFormatter::created(
@@ -76,13 +53,10 @@ pub async fn register(
     }
 }
 
-pub async fn login(state: web::Data<HttpAppState>, body: web::Json<LoginRequest>) -> HttpResponse {
-    if let Err(e) = body.validate() {
-        return HttpResponse::BadRequest().json(ResponseFormatter::validation_error(Some(
-            serde_json::to_value(e.to_string()).unwrap(),
-        )));
-    }
-
+pub async fn login(
+    state: web::Data<HttpAppState>,
+    ValidatedJson(body): ValidatedJson<LoginRequest>,
+) -> HttpResponse {
     match state.auth_service.login(&body.email, &body.password).await {
         Ok((user, token)) => {
             let cookie = Cookie::build("authToken", token)
@@ -103,16 +77,11 @@ pub async fn login(state: web::Data<HttpAppState>, body: web::Json<LoginRequest>
     }
 }
 
-pub async fn get_profile(state: web::Data<HttpAppState>, req: HttpRequest) -> HttpResponse {
-    let user = match req.extensions().get::<AuthenticatedUser>() {
-        Some(u) => u.clone(),
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"));
-        }
-    };
-
-    match state.auth_service.get_profile(&user.user_id).await {
+pub async fn get_profile(
+    state: web::Data<HttpAppState>,
+    CurrentPrincipal(principal): CurrentPrincipal,
+) -> HttpResponse {
+    match state.auth_service.get_profile(&principal.user_id).await {
         Ok(profile) => HttpResponse::Ok().json(ResponseFormatter::ok(
             profile,
             "Profile retrieved successfully",
@@ -123,25 +92,17 @@ pub async fn get_profile(state: web::Data<HttpAppState>, req: HttpRequest) -> Ht
 
 pub async fn update_profile(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
-    body: web::Json<UpdateProfileRequest>,
+    CurrentPrincipal(principal): CurrentPrincipal,
+    ValidatedJson(body): ValidatedJson<UpdateProfileRequest>,
 ) -> HttpResponse {
-    let user = match req.extensions().get::<AuthenticatedUser>() {
-        Some(u) => u.clone(),
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"));
-        }
-    };
-
     let updates = UserProfileUpdate {
-        username: body.username.clone(),
-        email: body.email.clone(),
+        username: body.username,
+        email: body.email,
     };
 
     match state
         .auth_service
-        .update_profile(&user.user_id, updates)
+        .update_profile(&principal.user_id, updates)
         .await
     {
         Ok(profile) => HttpResponse::Ok().json(ResponseFormatter::ok(
@@ -154,26 +115,14 @@ pub async fn update_profile(
 
 pub async fn deactivate_user(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
+    CurrentPrincipal(principal): CurrentPrincipal,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let caller = match req.extensions().get::<AuthenticatedUser>() {
-        Some(u) => u.clone(),
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"));
-        }
-    };
-    let target_user_id = path.into_inner();
+    let target_user_id = UserId::new(path.into_inner());
 
     match state
         .auth_service
-        .deactivate_user(
-            &target_user_id,
-            &caller.user_id,
-            &caller.role,
-            caller.client_id.as_deref(),
-        )
+        .deactivate_user(&principal, &target_user_id)
         .await
     {
         Ok(user) => {
@@ -185,26 +134,14 @@ pub async fn deactivate_user(
 
 pub async fn activate_user(
     state: web::Data<HttpAppState>,
-    req: HttpRequest,
+    CurrentPrincipal(principal): CurrentPrincipal,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let caller = match req.extensions().get::<AuthenticatedUser>() {
-        Some(u) => u.clone(),
-        None => {
-            return HttpResponse::Unauthorized()
-                .json(ResponseFormatter::unauthorized("Authentication required"));
-        }
-    };
-    let target_user_id = path.into_inner();
+    let target_user_id = UserId::new(path.into_inner());
 
     match state
         .auth_service
-        .activate_user(
-            &target_user_id,
-            &caller.user_id,
-            &caller.role,
-            caller.client_id.as_deref(),
-        )
+        .activate_user(&principal, &target_user_id)
         .await
     {
         Ok(user) => {

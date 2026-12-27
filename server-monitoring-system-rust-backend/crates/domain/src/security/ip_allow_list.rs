@@ -1,33 +1,27 @@
 use std::net::IpAddr;
 
-/// IP address utilities for validation and CIDR matching (IPv4 + IPv6).
-pub struct IpUtils;
+/// Network allow-list matcher supporting exact IPv4/IPv6, wildcards, and IPv4 CIDR ranges.
+pub struct IpAllowList;
 
-impl IpUtils {
-    pub fn ip_to_int(ip: &str) -> Option<u32> {
+impl IpAllowList {
+    pub fn ipv4_to_u32(ip: &str) -> Option<u32> {
         if ip.is_empty() {
             return None;
         }
-        let ipv4 = if let Some(rest) = ip.strip_prefix("::ffff:") {
-            rest
-        } else {
-            ip
-        };
+        let ipv4 = ip.strip_prefix("::ffff:").unwrap_or(ip);
         let addr: std::net::Ipv4Addr = ipv4.parse().ok()?;
         Some(u32::from(addr))
     }
 
-    pub fn is_ip_allowed(client_ip: &str, allowed_ips: &[String]) -> bool {
+    pub fn is_allowed(client_ip: &str, allowed_ips: &[String]) -> bool {
         if allowed_ips.is_empty() {
             return true;
         }
 
         let normalized = if client_ip == "::1" {
             "127.0.0.1"
-        } else if let Some(rest) = client_ip.strip_prefix("::ffff:") {
-            rest
         } else {
-            client_ip
+            client_ip.strip_prefix("::ffff:").unwrap_or(client_ip)
         };
 
         let parsed_client: Option<IpAddr> = normalized.parse().ok();
@@ -68,27 +62,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ip_to_int() {
-        assert_eq!(IpUtils::ip_to_int("127.0.0.1"), Some(2130706433));
-        assert_eq!(IpUtils::ip_to_int("::ffff:127.0.0.1"), Some(2130706433));
-        assert_eq!(IpUtils::ip_to_int(""), None);
-        assert_eq!(IpUtils::ip_to_int("invalid"), None);
+    fn ipv4_conversion_handles_mapped_v6() {
+        assert_eq!(IpAllowList::ipv4_to_u32("127.0.0.1"), Some(2_130_706_433));
+        assert_eq!(
+            IpAllowList::ipv4_to_u32("::ffff:127.0.0.1"),
+            Some(2_130_706_433)
+        );
+        assert_eq!(IpAllowList::ipv4_to_u32(""), None);
+        assert_eq!(IpAllowList::ipv4_to_u32("invalid"), None);
     }
 
     #[test]
-    fn test_is_ip_allowed() {
-        assert!(IpUtils::is_ip_allowed("127.0.0.1", &[]));
-        assert!(IpUtils::is_ip_allowed(
-            "127.0.0.1",
-            &["0.0.0.0/0".to_string()]
-        ));
-        assert!(IpUtils::is_ip_allowed(
+    fn cidr_and_wildcard_matching() {
+        assert!(IpAllowList::is_allowed("127.0.0.1", &[]));
+        assert!(IpAllowList::is_allowed("127.0.0.1", &["0.0.0.0/0".into()]));
+        assert!(IpAllowList::is_allowed(
             "192.168.1.5",
-            &["192.168.1.0/24".to_string()]
+            &["192.168.1.0/24".into()]
         ));
-        assert!(!IpUtils::is_ip_allowed(
+        assert!(!IpAllowList::is_allowed(
             "10.0.0.1",
-            &["192.168.1.0/24".to_string()]
+            &["192.168.1.0/24".into()]
         ));
     }
 }

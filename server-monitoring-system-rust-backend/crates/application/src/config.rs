@@ -231,6 +231,27 @@ impl IngestWorkerConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct CorsConfig {
+    pub allowed_origins: Vec<String>,
+}
+
+impl CorsConfig {
+    pub fn from_env() -> Self {
+        let raw = env_or(
+            "CORS_ALLOWED_ORIGINS",
+            "http://localhost:3000,http://127.0.0.1:3000",
+        );
+        let allowed_origins = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        Self { allowed_origins }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ApiServerConfig {
     pub environment: String,
     pub port: u16,
@@ -241,6 +262,7 @@ pub struct ApiServerConfig {
     pub jwt: JwtConfig,
     pub rate_limit: RateLimitConfig,
     pub cookie: CookieConfig,
+    pub cors: CorsConfig,
     pub resilience: ResilienceConfig,
     pub password_policy: PasswordPolicyConfig,
     pub cache: CacheConfig,
@@ -270,6 +292,7 @@ impl ApiServerConfig {
                 same_site_lax: true,
                 expires_in_ms: parse_env("COOKIE_EXPIRES_IN_MS", 24 * 60 * 60 * 1_000),
             },
+            cors: CorsConfig::from_env(),
             resilience: ResilienceConfig::from_env(),
             password_policy: PasswordPolicyConfig::from_env(),
             cache: CacheConfig::from_env(),

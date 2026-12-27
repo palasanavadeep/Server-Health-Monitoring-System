@@ -1,5 +1,6 @@
 pub mod api_key_repo;
 pub mod client_repo;
+pub(crate) mod pg_helpers;
 pub mod pool;
 pub mod tenant_config_repo;
 pub mod user_repo;

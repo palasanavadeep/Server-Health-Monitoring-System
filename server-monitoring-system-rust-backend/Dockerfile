@@ -31,7 +31,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --bin api-server --bin ingestor-worker
 
-FROM debian:trixie-slim AS runtime
+# ── Runtime Target 1: Stateless HTTP API Server ───────────────────────────────
+FROM debian:trixie-slim AS api-server
 WORKDIR /app
 
 RUN apt-get update && \
@@ -40,12 +41,28 @@ RUN apt-get update && \
         curl && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/target/release/api-server      /usr/local/bin/api-server
-COPY --from=builder /app/target/release/ingestor-worker /usr/local/bin/ingestor-worker
-COPY scripts/ /app/scripts/
+COPY --from=builder /app/target/release/api-server /usr/local/bin/api-server
 
 RUN useradd -m -u 1001 appuser && chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 5000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["curl", "-f", "http://127.0.0.1:5000/health"]
 CMD ["api-server"]
+
+# ── Runtime Target 2: Kafka -> ClickHouse Batch Ingestor Worker ───────────────
+FROM debian:trixie-slim AS ingestor-worker
+WORKDIR /app
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/target/release/ingestor-worker /usr/local/bin/ingestor-worker
+
+RUN useradd -m -u 1001 appuser && chown -R appuser:appuser /app
+USER appuser
+
+CMD ["ingestor-worker"]

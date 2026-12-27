@@ -1,26 +1,47 @@
 use actix_web::{
     body::BoxBody,
-    dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
-    Error, HttpMessage, HttpResponse,
+    dev::{forward_ready, Payload, Service, ServiceRequest, ServiceResponse, Transform},
+    Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, ResponseError,
 };
-use futures::future::{ok, LocalBoxFuture, Ready};
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use futures::future::{ok, ready, LocalBoxFuture, Ready};
 use std::rc::Rc;
 
 use application::config::ApiServerConfig;
-use domain::user::JwtClaims;
+use application::security::JwtClaims;
+use domain::AuthPrincipal;
+use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 
 use crate::response::ResponseFormatter;
 
+/// Actix `FromRequest` extractor that yields the verified `AuthPrincipal` from request extensions.
 #[derive(Debug, Clone)]
-pub struct AuthenticatedUser {
-    pub user_id: String,
-    pub email: String,
-    pub username: String,
-    pub role: String,
-    pub client_id: Option<String>,
-    pub is_super_admin: bool,
-    pub can_view_analytics: bool,
+pub struct CurrentPrincipal(pub AuthPrincipal);
+
+#[derive(Debug)]
+pub struct MissingPrincipalError;
+
+impl std::fmt::Display for MissingPrincipalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Authentication required")
+    }
+}
+
+impl ResponseError for MissingPrincipalError {
+    fn error_response(&self) -> HttpResponse {
+        HttpResponse::Unauthorized().json(ResponseFormatter::unauthorized("Authentication required"))
+    }
+}
+
+impl FromRequest for CurrentPrincipal {
+    type Error = MissingPrincipalError;
+    type Future = Ready<Result<Self, Self::Error>>;
+
+    fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
+        match req.extensions().get::<AuthPrincipal>() {
+            Some(p) => ready(Ok(CurrentPrincipal(p.clone()))),
+            None => ready(Err(MissingPrincipalError)),
+        }
+    }
 }
 
 pub struct Authenticate {
@@ -94,16 +115,15 @@ where
             match decode::<JwtClaims>(&token, &decoding_key, &validation) {
                 Ok(token_data) => {
                     let claims = token_data.claims;
-                    let user = AuthenticatedUser {
+                    let principal = AuthPrincipal {
                         user_id: claims.user_id,
                         email: claims.email,
                         username: claims.username,
                         role: claims.role,
                         client_id: claims.client_id,
-                        is_super_admin: claims.is_super_admin,
                         can_view_analytics: claims.can_view_analytics,
                     };
-                    req.extensions_mut().insert(user);
+                    req.extensions_mut().insert(principal);
                     let res = service.call(req).await?;
                     Ok(res.map_into_boxed_body())
                 }

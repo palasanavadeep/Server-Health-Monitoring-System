@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use clickhouse::Client;
 
 use application::config::ClickHouseConfig;
-use application::ports::health::{HealthComponentStatus, HealthProbe};
+use application::health::{HealthCheck, HealthStatus};
 
 pub fn create_clickhouse_client(cfg: &ClickHouseConfig) -> Client {
     let mut client = Client::default()
@@ -29,14 +29,14 @@ impl ClickHouseHealthProbe {
 }
 
 #[async_trait]
-impl HealthProbe for ClickHouseHealthProbe {
+impl HealthCheck for ClickHouseHealthProbe {
     fn component_name(&self) -> &'static str {
         "clickhouse"
     }
 
-    async fn check(&self) -> HealthComponentStatus {
+    async fn check(&self) -> HealthStatus {
         let healthy = self.client.query("SELECT 1").execute().await.is_ok();
-        HealthComponentStatus {
+        HealthStatus {
             name: "clickhouse".to_string(),
             healthy,
             status: if healthy { "up" } else { "down" }.to_string(),

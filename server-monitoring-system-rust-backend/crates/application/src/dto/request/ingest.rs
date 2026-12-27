@@ -15,16 +15,4 @@ pub struct IngestHitRequest {
 
     pub status_code: u16,
     pub latency_ms: f64,
-
-    #[serde(skip_deserializing, default)]
-    pub client_id: String,
-
-    #[serde(skip_deserializing, default)]
-    pub api_key_id: Option<String>,
-
-    #[serde(skip_deserializing, default)]
-    pub ip: Option<String>,
-
-    #[serde(skip_deserializing, default)]
-    pub user_agent: Option<String>,
 }

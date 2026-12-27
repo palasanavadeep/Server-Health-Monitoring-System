@@ -5,7 +5,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
 use application::config::PostgresConfig;
-use application::ports::health::{HealthComponentStatus, HealthProbe};
+use application::health::{HealthCheck, HealthStatus};
 use domain::DomainError;
 
 pub async fn create_pg_pool(cfg: &PostgresConfig) -> Result<PgPool, DomainError> {
@@ -39,14 +39,14 @@ impl PostgresHealthProbe {
 }
 
 #[async_trait]
-impl HealthProbe for PostgresHealthProbe {
+impl HealthCheck for PostgresHealthProbe {
     fn component_name(&self) -> &'static str {
         "postgres"
     }
 
-    async fn check(&self) -> HealthComponentStatus {
+    async fn check(&self) -> HealthStatus {
         let healthy = sqlx::query("SELECT 1").execute(&self.pool).await.is_ok();
-        HealthComponentStatus {
+        HealthStatus {
             name: "postgres".to_string(),
             healthy,
             status: if healthy { "up" } else { "down" }.to_string(),

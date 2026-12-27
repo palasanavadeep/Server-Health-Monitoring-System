@@ -3,38 +3,42 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use application::ports::control_plane::ClientRepository;
-use domain::client::Client;
-use domain::tenant_config::TenantConfig;
-use domain::DomainError;
+use application::repositories::ClientRepository;
+use domain::config::TenantConfig;
+use domain::entities::Client;
+use domain::{AuditMetadata, ClientId, DomainError, UserId};
+
+use crate::pg_helpers::{map_pg_err, parse_uuid};
 
 #[derive(sqlx::FromRow)]
-struct ClientRow {
-    id: Uuid,
-    name: String,
-    slug: String,
-    email: String,
-    description: Option<String>,
-    website: Option<String>,
-    is_active: bool,
-    created_by: Option<Uuid>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+pub(crate) struct ClientRow {
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) slug: String,
+    pub(crate) email: String,
+    pub(crate) description: Option<String>,
+    pub(crate) website: Option<String>,
+    pub(crate) is_active: bool,
+    pub(crate) created_by: Option<Uuid>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
 }
 
 impl ClientRow {
-    fn into_domain(self) -> Client {
+    pub(crate) fn into_domain(self) -> Client {
         Client {
-            id: Some(self.id.to_string()),
+            id: Some(ClientId::new(self.id.to_string())),
             name: self.name,
             slug: self.slug,
             email: self.email,
             description: self.description,
             website: self.website,
             is_active: self.is_active,
-            created_by: self.created_by.map(|u| u.to_string()),
-            created_at: Some(self.created_at),
-            updated_at: Some(self.updated_at),
+            audit: AuditMetadata::from_record(
+                self.created_by.map(|u| UserId::new(u.to_string())),
+                self.created_at,
+                self.updated_at,
+            ),
         }
     }
 }
@@ -49,12 +53,7 @@ impl PostgresClientRepository {
     }
 
     fn map_err(e: sqlx::Error) -> DomainError {
-        if let Some(db_err) = e.as_database_error() {
-            if db_err.code().as_deref() == Some("23505") {
-                return DomainError::conflict("Client already exists");
-            }
-        }
-        DomainError::storage(e.to_string())
+        map_pg_err(e, "Client already exists", None)
     }
 }
 
@@ -66,9 +65,10 @@ impl ClientRepository for PostgresClientRepository {
         default_config: TenantConfig,
     ) -> Result<Client, DomainError> {
         let created_by = client
+            .audit
             .created_by
-            .as_deref()
-            .and_then(|id| Uuid::parse_str(id).ok());
+            .as_ref()
+            .and_then(|id| Uuid::parse_str(id.as_str()).ok());
 
         let mut tx = self
             .pool
@@ -119,9 +119,8 @@ impl ClientRepository for PostgresClientRepository {
         Ok(row.into_domain())
     }
 
-    async fn find_by_id(&self, client_id: &str) -> Result<Option<Client>, DomainError> {
-        let cid = Uuid::parse_str(client_id)
-            .map_err(|_| DomainError::bad_request("Invalid client ID format"))?;
+    async fn find_by_id(&self, client_id: &ClientId) -> Result<Option<Client>, DomainError> {
+        let cid = parse_uuid(client_id.as_str(), "client")?;
         let row: Option<ClientRow> = sqlx::query_as(
             r#"
             SELECT id, name, slug, email, description, website, is_active,

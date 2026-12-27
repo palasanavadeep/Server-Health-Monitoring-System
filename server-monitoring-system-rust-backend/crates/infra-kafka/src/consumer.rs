@@ -8,7 +8,7 @@ use rdkafka::message::Headers;
 use rdkafka::{Message, Offset, TopicPartitionList};
 
 use application::config::KafkaConfig;
-use application::ports::messaging::{ConsumedMessage, EventBatchConsumer};
+use application::messaging::{ConsumedMessage, EventBatchConsumer};
 use domain::DomainError;
 
 pub struct KafkaBatchConsumer {

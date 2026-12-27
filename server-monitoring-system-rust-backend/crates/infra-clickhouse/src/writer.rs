@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 use clickhouse::{Client, Row};
 use serde::Serialize;
 
-use application::ports::analytics::AnalyticsBatchWriter;
-use domain::ingest::RawHitRecord;
+use application::repositories::AnalyticsWriter;
+use domain::telemetry::ingest::RawHitRecord;
 use domain::DomainError;
 
 #[derive(Debug, Row, Serialize)]
@@ -38,7 +38,7 @@ impl ClickHouseAnalyticsWriter {
 }
 
 #[async_trait]
-impl AnalyticsBatchWriter for ClickHouseAnalyticsWriter {
+impl AnalyticsWriter for ClickHouseAnalyticsWriter {
     async fn write_raw_hits(&self, records: &[RawHitRecord]) -> Result<(), DomainError> {
         if records.is_empty() {
             return Ok(());

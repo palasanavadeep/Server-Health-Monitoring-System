@@ -6,7 +6,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::producer::{BaseProducer, Producer};
 
 use application::config::KafkaConfig;
-use application::ports::health::{HealthComponentStatus, HealthProbe};
+use application::health::{HealthCheck, HealthStatus};
 
 pub struct KafkaHealthProbe {
     producer: Arc<BaseProducer>,
@@ -28,12 +28,12 @@ impl KafkaHealthProbe {
 }
 
 #[async_trait]
-impl HealthProbe for KafkaHealthProbe {
+impl HealthCheck for KafkaHealthProbe {
     fn component_name(&self) -> &'static str {
         "kafka"
     }
 
-    async fn check(&self) -> HealthComponentStatus {
+    async fn check(&self) -> HealthStatus {
         let producer = self.producer.clone();
         let topic = self.topic.clone();
 
@@ -46,7 +46,7 @@ impl HealthProbe for KafkaHealthProbe {
         .await
         .unwrap_or(false);
 
-        HealthComponentStatus {
+        HealthStatus {
             name: "kafka".to_string(),
             healthy,
             status: if healthy { "up" } else { "down" }.to_string(),

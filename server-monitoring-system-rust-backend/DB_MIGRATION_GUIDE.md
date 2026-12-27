@@ -31,4 +31,5 @@ docker exec -i server-monitoring-clickhouse \
 
 - MongoDB (`users`, `clients`, `apikeys`, `apihits`) and RabbitMQ (`server_hits`, `server_hits.metrics`) are retired in v2.0.
 - `histogram_profiles` and the 23 `latency_le_*` PostgreSQL columns are replaced by ClickHouse `quantileDD(0.01)` DDSketch states and dynamic per-tenant `apdex_threshold_ms` evaluation on `raw_hits`.
+- `api_keys` stores SHA-256 hashes in `key_hash` (`VARCHAR(64) UNIQUE`) and masked previews in `key_value`. If upgrading an existing dev database volume created before `key_hash` was introduced, recreate the volume (`docker-compose down -v`) or run `scripts/init-postgres.sql` cleanly.
 - Legacy PostgreSQL v1 -> v2 SQL scripts remain archived in `scripts/migrate-*.sql` for historical reference.

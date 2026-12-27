@@ -1,14 +1,14 @@
 use crate::config::PasswordPolicyConfig;
 
-pub struct SecurityUtils;
+pub struct PasswordPolicyValidator;
 
 pub struct PasswordValidationResult {
     pub success: bool,
     pub errors: Vec<String>,
 }
 
-impl SecurityUtils {
-    pub fn validate_password(
+impl PasswordPolicyValidator {
+    pub fn validate(
         password: &str,
         policy: &PasswordPolicyConfig,
     ) -> PasswordValidationResult {

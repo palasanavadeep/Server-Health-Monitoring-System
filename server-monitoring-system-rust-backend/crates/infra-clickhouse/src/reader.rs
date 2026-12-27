@@ -5,15 +5,27 @@ use chrono::{DateTime, Timelike, Utc};
 use clickhouse::{Client, Row};
 use serde::Deserialize;
 
-use application::ports::analytics::AnalyticsQueryReader;
-use domain::metrics::{
+use application::repositories::AnalyticsReader;
+use domain::config::TenantConfig;
+use domain::telemetry::metrics::{
     ApdexScore, ApiMetricsEntry, EndpointMetrics, EndpointStat, LatencyPercentiles, OverallStats,
     ServiceEndpointStat, ServiceSummary, StatusDistribution, TimeSeriesEntry,
 };
-use domain::tenant_config::TenantConfig;
-use domain::DomainError;
+use domain::{ClientId, DomainError};
 
 const MAX_QUERY_LIMIT: i64 = 1_000;
+
+const QUANTILES_SELECT: &str = r#"[
+    quantileDDMerge(0.01, 0.50)(latency_dd),
+    quantileDDMerge(0.01, 0.75)(latency_dd),
+    quantileDDMerge(0.01, 0.90)(latency_dd),
+    quantileDDMerge(0.01, 0.95)(latency_dd),
+    quantileDDMerge(0.01, 0.99)(latency_dd)
+] AS quantiles"#;
+
+const APDEX_COUNTS_SELECT: &str = r#"countIf(status_code < 500 AND latency_ms <= ?) AS satisfied,
+countIf(status_code < 500 AND latency_ms > ? AND latency_ms <= ?) AS tolerating,
+countIf(status_code >= 500 OR latency_ms > ?) AS frustrated"#;
 
 pub struct ClickHouseAnalyticsReader {
     client: Client,
@@ -170,74 +182,53 @@ struct CountRow {
 }
 
 #[async_trait]
-impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
+impl AnalyticsReader for ClickHouseAnalyticsReader {
     async fn get_overall_stats(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     ) -> Result<OverallStats, DomainError> {
         let start_s = truncate_to_hour(start_time).timestamp();
         let end_s = end_time.timestamp();
-
-        let row = if let Some(cid) = client_id {
-            self.client
-                .query(
-                    r#"
-                    SELECT
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        unique_services,
-                        unique_endpoints
-                    FROM (
-                        SELECT
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            uniqExact(service_name) AS unique_services,
-                            uniqExact((endpoint, method)) AS unique_endpoints
-                        FROM endpoint_metrics_hourly
-                        WHERE client_id = ?
-                          AND time_bucket >= fromUnixTimestamp(?)
-                          AND time_bucket <= fromUnixTimestamp(?)
-                    )
-                    "#,
-                )
-                .bind(cid)
-                .bind(start_s)
-                .bind(end_s)
-                .fetch_optional::<OverallStatsRow>()
-                .await
+        let tenant_filter = if client_id.is_some() {
+            "client_id = ? AND "
         } else {
-            self.client
-                .query(
-                    r#"
-                    SELECT
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        unique_services,
-                        unique_endpoints
-                    FROM (
-                        SELECT
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            uniqExact(service_name) AS unique_services,
-                            uniqExact((endpoint, method)) AS unique_endpoints
-                        FROM endpoint_metrics_hourly
-                        WHERE time_bucket >= fromUnixTimestamp(?)
-                          AND time_bucket <= fromUnixTimestamp(?)
-                    )
-                    "#,
-                )
-                .bind(start_s)
-                .bind(end_s)
-                .fetch_optional::<OverallStatsRow>()
-                .await
+            ""
+        };
+
+        let sql = format!(
+            r#"
+            SELECT
+                total_hits,
+                error_hits,
+                if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
+                unique_services,
+                unique_endpoints
+            FROM (
+                SELECT
+                    sum(total_hits) AS total_hits,
+                    sum(error_hits) AS error_hits,
+                    sum(sum_latency) AS sum_latency,
+                    uniqExact(service_name) AS unique_services,
+                    uniqExact((endpoint, method)) AS unique_endpoints
+                FROM endpoint_metrics_hourly
+                WHERE {tenant_filter}time_bucket >= fromUnixTimestamp(?)
+                  AND time_bucket <= fromUnixTimestamp(?)
+            )
+            "#
+        );
+
+        let mut q = self.client.query(&sql);
+        if let Some(cid) = client_id {
+            q = q.bind(cid.as_str());
         }
-        .map_err(|e| DomainError::storage(e.to_string()))?;
+        let row = q
+            .bind(start_s)
+            .bind(end_s)
+            .fetch_optional::<OverallStatsRow>()
+            .await
+            .map_err(|e| DomainError::storage(e.to_string()))?;
 
         Ok(match row {
             Some(r) => OverallStats {
@@ -253,7 +244,7 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
     async fn get_top_endpoints(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         limit: i64,
         start_time: Option<DateTime<Utc>>,
         end_time: Option<DateTime<Utc>>,
@@ -301,7 +292,7 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
         let mut q = self.client.query(&sql);
         if let Some(cid) = client_id {
-            q = q.bind(cid);
+            q = q.bind(cid.as_str());
         }
         if let Some(s) = start_s {
             q = q.bind(s);
@@ -331,7 +322,7 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
     async fn get_time_series(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
         limit: i64,
@@ -339,89 +330,56 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
         let limit = limit.clamp(1, MAX_QUERY_LIMIT);
         let start_s = truncate_to_hour(start_time).timestamp();
         let end_s = end_time.timestamp();
-
-        let rows = if let Some(cid) = client_id {
-            self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name,
-                        endpoint,
-                        method,
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        min_latency,
-                        max_latency,
-                        time_bucket_ms
-                    FROM (
-                        SELECT
-                            service_name,
-                            endpoint,
-                            method,
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            min(min_latency) AS min_latency,
-                            max(max_latency) AS max_latency,
-                            toInt64(toUnixTimestamp(time_bucket)) * 1000 AS time_bucket_ms
-                        FROM endpoint_metrics_hourly
-                        WHERE client_id = ?
-                          AND time_bucket >= fromUnixTimestamp(?)
-                          AND time_bucket <= fromUnixTimestamp(?)
-                        GROUP BY service_name, endpoint, method, time_bucket
-                    )
-                    ORDER BY time_bucket_ms DESC
-                    LIMIT ?
-                    "#,
-                )
-                .bind(cid)
-                .bind(start_s)
-                .bind(end_s)
-                .bind(limit)
-                .fetch_all::<TimeSeriesRow>()
-                .await
+        let tenant_filter = if client_id.is_some() {
+            "client_id = ? AND "
         } else {
-            self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name,
-                        endpoint,
-                        method,
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        min_latency,
-                        max_latency,
-                        time_bucket_ms
-                    FROM (
-                        SELECT
-                            service_name,
-                            endpoint,
-                            method,
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            min(min_latency) AS min_latency,
-                            max(max_latency) AS max_latency,
-                            toInt64(toUnixTimestamp(time_bucket)) * 1000 AS time_bucket_ms
-                        FROM endpoint_metrics_hourly
-                        WHERE time_bucket >= fromUnixTimestamp(?)
-                          AND time_bucket <= fromUnixTimestamp(?)
-                        GROUP BY service_name, endpoint, method, time_bucket
-                    )
-                    ORDER BY time_bucket_ms DESC
-                    LIMIT ?
-                    "#,
-                )
-                .bind(start_s)
-                .bind(end_s)
-                .bind(limit)
-                .fetch_all::<TimeSeriesRow>()
-                .await
+            ""
+        };
+
+        let sql = format!(
+            r#"
+            SELECT
+                service_name,
+                endpoint,
+                method,
+                total_hits,
+                error_hits,
+                if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
+                min_latency,
+                max_latency,
+                time_bucket_ms
+            FROM (
+                SELECT
+                    service_name,
+                    endpoint,
+                    method,
+                    sum(total_hits) AS total_hits,
+                    sum(error_hits) AS error_hits,
+                    sum(sum_latency) AS sum_latency,
+                    min(min_latency) AS min_latency,
+                    max(max_latency) AS max_latency,
+                    toInt64(toUnixTimestamp(time_bucket)) * 1000 AS time_bucket_ms
+                FROM endpoint_metrics_hourly
+                WHERE {tenant_filter}time_bucket >= fromUnixTimestamp(?)
+                  AND time_bucket <= fromUnixTimestamp(?)
+                GROUP BY service_name, endpoint, method, time_bucket
+            )
+            ORDER BY time_bucket_ms DESC
+            LIMIT ?
+            "#
+        );
+
+        let mut q = self.client.query(&sql);
+        if let Some(cid) = client_id {
+            q = q.bind(cid.as_str());
         }
-        .map_err(|e| DomainError::storage(e.to_string()))?;
+        let rows = q
+            .bind(start_s)
+            .bind(end_s)
+            .bind(limit)
+            .fetch_all::<TimeSeriesRow>()
+            .await
+            .map_err(|e| DomainError::storage(e.to_string()))?;
 
         Ok(rows
             .into_iter()
@@ -442,11 +400,18 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
     async fn get_endpoint_metrics_page(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         tenant_config: &TenantConfig,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<ApiMetricsEntry>, i64), DomainError> {
+        let cid = client_id.as_str();
+        let start_s = truncate_to_hour(start_time).timestamp();
+        let end_s = end_time.timestamp();
+        let start_ms = start_time.timestamp_millis();
+        let end_ms = end_time.timestamp_millis();
         let t = tenant_config.apdex_threshold_ms;
         let t4 = t * 4.0;
 
@@ -454,67 +419,75 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
             let row = self
                 .client
                 .query(
-                    "SELECT uniqExact((service_name, endpoint, method)) AS cnt FROM endpoint_metrics_hourly WHERE client_id = ?",
+                    r#"
+                    SELECT uniqExact((service_name, endpoint, method)) AS cnt
+                    FROM endpoint_metrics_hourly
+                    WHERE client_id = ?
+                      AND time_bucket >= fromUnixTimestamp(?)
+                      AND time_bucket <= fromUnixTimestamp(?)
+                    "#,
                 )
-                .bind(client_id)
+                .bind(cid)
+                .bind(start_s)
+                .bind(end_s)
                 .fetch_one::<CountRow>()
                 .await
                 .map_err(|e| DomainError::storage(e.to_string()))?;
             Ok::<i64, DomainError>(row.cnt as i64)
         };
 
+        let page_sql = format!(
+            r#"
+            SELECT
+                service_name,
+                endpoint,
+                method,
+                total_hits,
+                error_hits,
+                if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
+                min_latency,
+                max_latency,
+                active_buckets,
+                status_1xx,
+                status_2xx,
+                status_3xx,
+                status_4xx,
+                status_5xx,
+                quantiles
+            FROM (
+                SELECT
+                    service_name,
+                    endpoint,
+                    method,
+                    sum(total_hits) AS total_hits,
+                    sum(error_hits) AS error_hits,
+                    sum(sum_latency) AS sum_latency,
+                    min(min_latency) AS min_latency,
+                    max(max_latency) AS max_latency,
+                    uniqExact(time_bucket) AS active_buckets,
+                    sum(status_1xx) AS status_1xx,
+                    sum(status_2xx) AS status_2xx,
+                    sum(status_3xx) AS status_3xx,
+                    sum(status_4xx) AS status_4xx,
+                    sum(status_5xx) AS status_5xx,
+                    {QUANTILES_SELECT}
+                FROM endpoint_metrics_hourly
+                WHERE client_id = ?
+                  AND time_bucket >= fromUnixTimestamp(?)
+                  AND time_bucket <= fromUnixTimestamp(?)
+                GROUP BY service_name, endpoint, method
+            )
+            ORDER BY total_hits DESC, service_name, endpoint
+            LIMIT ? OFFSET ?
+            "#
+        );
+
         let page_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name,
-                        endpoint,
-                        method,
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        min_latency,
-                        max_latency,
-                        active_buckets,
-                        status_1xx,
-                        status_2xx,
-                        status_3xx,
-                        status_4xx,
-                        status_5xx,
-                        quantiles
-                    FROM (
-                        SELECT
-                            service_name,
-                            endpoint,
-                            method,
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            min(min_latency) AS min_latency,
-                            max(max_latency) AS max_latency,
-                            uniqExact(time_bucket) AS active_buckets,
-                            sum(status_1xx) AS status_1xx,
-                            sum(status_2xx) AS status_2xx,
-                            sum(status_3xx) AS status_3xx,
-                            sum(status_4xx) AS status_4xx,
-                            sum(status_5xx) AS status_5xx,
-                            [
-                                quantileDDMerge(0.01, 0.50)(latency_dd),
-                                quantileDDMerge(0.01, 0.75)(latency_dd),
-                                quantileDDMerge(0.01, 0.90)(latency_dd),
-                                quantileDDMerge(0.01, 0.95)(latency_dd),
-                                quantileDDMerge(0.01, 0.99)(latency_dd)
-                            ] AS quantiles
-                        FROM endpoint_metrics_hourly
-                        WHERE client_id = ?
-                        GROUP BY service_name, endpoint, method
-                    )
-                    ORDER BY total_hits DESC, service_name, endpoint
-                    LIMIT ? OFFSET ?
-                    "#,
-                )
-                .bind(client_id)
+                .query(&page_sql)
+                .bind(cid)
+                .bind(start_s)
+                .bind(end_s)
                 .bind(limit)
                 .bind(offset)
                 .fetch_all::<EndpointRollupRow>()
@@ -522,27 +495,31 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
                 .map_err(|e| DomainError::storage(e.to_string()))
         };
 
+        let apdex_sql = format!(
+            r#"
+            SELECT
+                service_name AS key_a,
+                endpoint     AS key_b,
+                method       AS key_c,
+                {APDEX_COUNTS_SELECT}
+            FROM raw_hits
+            WHERE client_id = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp <= fromUnixTimestamp64Milli(?)
+            GROUP BY service_name, endpoint, method
+            "#
+        );
+
         let apdex_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name AS key_a,
-                        endpoint     AS key_b,
-                        method       AS key_c,
-                        countIf(latency_ms <= ?) AS satisfied,
-                        countIf(latency_ms > ? AND latency_ms <= ?) AS tolerating,
-                        countIf(latency_ms > ?) AS frustrated
-                    FROM raw_hits
-                    WHERE client_id = ?
-                    GROUP BY service_name, endpoint, method
-                    "#,
-                )
+                .query(&apdex_sql)
                 .bind(t)
                 .bind(t)
                 .bind(t4)
                 .bind(t4)
-                .bind(client_id)
+                .bind(cid)
+                .bind(start_ms)
+                .bind(end_ms)
                 .fetch_all::<KeyedApdexRow>()
                 .await
                 .map_err(|e| DomainError::storage(e.to_string()))
@@ -604,7 +581,7 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
     async fn get_endpoint_metrics(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         endpoint: &str,
         method: &str,
@@ -612,6 +589,7 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     ) -> Result<EndpointMetrics, DomainError> {
+        let cid = client_id.as_str();
         let start_s = truncate_to_hour(start_time).timestamp();
         let end_s = end_time.timestamp();
         let start_ms = start_time.timestamp_millis();
@@ -619,34 +597,30 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
         let t = tenant_config.apdex_threshold_ms;
         let t4 = t * 4.0;
 
+        let rollup_sql = format!(
+            r#"
+            SELECT
+                sum(total_hits) AS total_hits,
+                sum(status_1xx) AS status_1xx,
+                sum(status_2xx) AS status_2xx,
+                sum(status_3xx) AS status_3xx,
+                sum(status_4xx) AS status_4xx,
+                sum(status_5xx) AS status_5xx,
+                {QUANTILES_SELECT}
+            FROM endpoint_metrics_hourly
+            WHERE client_id = ?
+              AND service_name = ?
+              AND endpoint = ?
+              AND method = ?
+              AND time_bucket >= fromUnixTimestamp(?)
+              AND time_bucket <= fromUnixTimestamp(?)
+            "#
+        );
+
         let rollup_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        sum(total_hits) AS total_hits,
-                        sum(status_1xx) AS status_1xx,
-                        sum(status_2xx) AS status_2xx,
-                        sum(status_3xx) AS status_3xx,
-                        sum(status_4xx) AS status_4xx,
-                        sum(status_5xx) AS status_5xx,
-                        [
-                                quantileDDMerge(0.01, 0.50)(latency_dd),
-                                quantileDDMerge(0.01, 0.75)(latency_dd),
-                                quantileDDMerge(0.01, 0.90)(latency_dd),
-                                quantileDDMerge(0.01, 0.95)(latency_dd),
-                                quantileDDMerge(0.01, 0.99)(latency_dd)
-                            ] AS quantiles
-                    FROM endpoint_metrics_hourly
-                    WHERE client_id = ?
-                      AND service_name = ?
-                      AND endpoint = ?
-                      AND method = ?
-                      AND time_bucket >= fromUnixTimestamp(?)
-                      AND time_bucket <= fromUnixTimestamp(?)
-                    "#,
-                )
-                .bind(client_id)
+                .query(&rollup_sql)
+                .bind(cid)
                 .bind(service_name)
                 .bind(endpoint)
                 .bind(method)
@@ -657,28 +631,28 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
                 .map_err(|e| DomainError::storage(e.to_string()))
         };
 
+        let apdex_sql = format!(
+            r#"
+            SELECT
+                {APDEX_COUNTS_SELECT}
+            FROM raw_hits
+            WHERE client_id = ?
+              AND service_name = ?
+              AND endpoint = ?
+              AND method = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp <= fromUnixTimestamp64Milli(?)
+            "#
+        );
+
         let apdex_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        countIf(latency_ms <= ?) AS satisfied,
-                        countIf(latency_ms > ? AND latency_ms <= ?) AS tolerating,
-                        countIf(latency_ms > ?) AS frustrated
-                    FROM raw_hits
-                    WHERE client_id = ?
-                      AND service_name = ?
-                      AND endpoint = ?
-                      AND method = ?
-                      AND timestamp >= fromUnixTimestamp64Milli(?)
-                      AND timestamp <= fromUnixTimestamp64Milli(?)
-                    "#,
-                )
+                .query(&apdex_sql)
                 .bind(t)
                 .bind(t)
                 .bind(t4)
                 .bind(t4)
-                .bind(client_id)
+                .bind(cid)
                 .bind(service_name)
                 .bind(endpoint)
                 .bind(method)
@@ -724,11 +698,12 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
     async fn get_all_services_summary(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         tenant_config: &TenantConfig,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     ) -> Result<Vec<ServiceSummary>, DomainError> {
+        let cid = client_id.as_str();
         let start_s = truncate_to_hour(start_time).timestamp();
         let end_s = end_time.timestamp();
         let start_ms = start_time.timestamp_millis();
@@ -736,55 +711,51 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
         let t = tenant_config.apdex_threshold_ms;
         let t4 = t * 4.0;
 
+        let summary_sql = format!(
+            r#"
+            SELECT
+                service_name,
+                total_hits,
+                error_hits,
+                if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
+                min_latency,
+                max_latency,
+                endpoint_count,
+                status_1xx,
+                status_2xx,
+                status_3xx,
+                status_4xx,
+                status_5xx,
+                quantiles
+            FROM (
+                SELECT
+                    service_name,
+                    sum(total_hits) AS total_hits,
+                    sum(error_hits) AS error_hits,
+                    sum(sum_latency) AS sum_latency,
+                    min(min_latency) AS min_latency,
+                    max(max_latency) AS max_latency,
+                    uniqExact((endpoint, method)) AS endpoint_count,
+                    sum(status_1xx) AS status_1xx,
+                    sum(status_2xx) AS status_2xx,
+                    sum(status_3xx) AS status_3xx,
+                    sum(status_4xx) AS status_4xx,
+                    sum(status_5xx) AS status_5xx,
+                    {QUANTILES_SELECT}
+                FROM endpoint_metrics_hourly
+                WHERE client_id = ?
+                  AND time_bucket >= fromUnixTimestamp(?)
+                  AND time_bucket <= fromUnixTimestamp(?)
+                GROUP BY service_name
+            )
+            ORDER BY total_hits DESC
+            "#
+        );
+
         let summary_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name,
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        min_latency,
-                        max_latency,
-                        endpoint_count,
-                        status_1xx,
-                        status_2xx,
-                        status_3xx,
-                        status_4xx,
-                        status_5xx,
-                        quantiles
-                    FROM (
-                        SELECT
-                            service_name,
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            min(min_latency) AS min_latency,
-                            max(max_latency) AS max_latency,
-                            uniqExact((endpoint, method)) AS endpoint_count,
-                            sum(status_1xx) AS status_1xx,
-                            sum(status_2xx) AS status_2xx,
-                            sum(status_3xx) AS status_3xx,
-                            sum(status_4xx) AS status_4xx,
-                            sum(status_5xx) AS status_5xx,
-                            [
-                                quantileDDMerge(0.01, 0.50)(latency_dd),
-                                quantileDDMerge(0.01, 0.75)(latency_dd),
-                                quantileDDMerge(0.01, 0.90)(latency_dd),
-                                quantileDDMerge(0.01, 0.95)(latency_dd),
-                                quantileDDMerge(0.01, 0.99)(latency_dd)
-                            ] AS quantiles
-                        FROM endpoint_metrics_hourly
-                        WHERE client_id = ?
-                          AND time_bucket >= fromUnixTimestamp(?)
-                          AND time_bucket <= fromUnixTimestamp(?)
-                        GROUP BY service_name
-                    )
-                    ORDER BY total_hits DESC
-                    "#,
-                )
-                .bind(client_id)
+                .query(&summary_sql)
+                .bind(cid)
                 .bind(start_s)
                 .bind(end_s)
                 .fetch_all::<ServiceSummaryRow>()
@@ -792,27 +763,27 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
                 .map_err(|e| DomainError::storage(e.to_string()))
         };
 
+        let apdex_sql = format!(
+            r#"
+            SELECT
+                service_name,
+                {APDEX_COUNTS_SELECT}
+            FROM raw_hits
+            WHERE client_id = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp <= fromUnixTimestamp64Milli(?)
+            GROUP BY service_name
+            "#
+        );
+
         let apdex_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name,
-                        countIf(latency_ms <= ?) AS satisfied,
-                        countIf(latency_ms > ? AND latency_ms <= ?) AS tolerating,
-                        countIf(latency_ms > ?) AS frustrated
-                    FROM raw_hits
-                    WHERE client_id = ?
-                      AND timestamp >= fromUnixTimestamp64Milli(?)
-                      AND timestamp <= fromUnixTimestamp64Milli(?)
-                    GROUP BY service_name
-                    "#,
-                )
+                .query(&apdex_sql)
                 .bind(t)
                 .bind(t)
                 .bind(t4)
                 .bind(t4)
-                .bind(client_id)
+                .bind(cid)
                 .bind(start_ms)
                 .bind(end_ms)
                 .fetch_all::<ServiceApdexRow>()
@@ -864,12 +835,13 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
     async fn get_service_summary(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         tenant_config: &TenantConfig,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     ) -> Result<Option<ServiceSummary>, DomainError> {
+        let cid = client_id.as_str();
         let start_s = truncate_to_hour(start_time).timestamp();
         let end_s = end_time.timestamp();
         let start_ms = start_time.timestamp_millis();
@@ -877,55 +849,51 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
         let t = tenant_config.apdex_threshold_ms;
         let t4 = t * 4.0;
 
+        let summary_sql = format!(
+            r#"
+            SELECT
+                service_name,
+                total_hits,
+                error_hits,
+                if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
+                min_latency,
+                max_latency,
+                endpoint_count,
+                status_1xx,
+                status_2xx,
+                status_3xx,
+                status_4xx,
+                status_5xx,
+                quantiles
+            FROM (
+                SELECT
+                    service_name,
+                    sum(total_hits) AS total_hits,
+                    sum(error_hits) AS error_hits,
+                    sum(sum_latency) AS sum_latency,
+                    min(min_latency) AS min_latency,
+                    max(max_latency) AS max_latency,
+                    uniqExact((endpoint, method)) AS endpoint_count,
+                    sum(status_1xx) AS status_1xx,
+                    sum(status_2xx) AS status_2xx,
+                    sum(status_3xx) AS status_3xx,
+                    sum(status_4xx) AS status_4xx,
+                    sum(status_5xx) AS status_5xx,
+                    {QUANTILES_SELECT}
+                FROM endpoint_metrics_hourly
+                WHERE client_id = ?
+                  AND service_name = ?
+                  AND time_bucket >= fromUnixTimestamp(?)
+                  AND time_bucket <= fromUnixTimestamp(?)
+                GROUP BY service_name
+            )
+            "#
+        );
+
         let summary_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name,
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        min_latency,
-                        max_latency,
-                        endpoint_count,
-                        status_1xx,
-                        status_2xx,
-                        status_3xx,
-                        status_4xx,
-                        status_5xx,
-                        quantiles
-                    FROM (
-                        SELECT
-                            service_name,
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            min(min_latency) AS min_latency,
-                            max(max_latency) AS max_latency,
-                            uniqExact((endpoint, method)) AS endpoint_count,
-                            sum(status_1xx) AS status_1xx,
-                            sum(status_2xx) AS status_2xx,
-                            sum(status_3xx) AS status_3xx,
-                            sum(status_4xx) AS status_4xx,
-                            sum(status_5xx) AS status_5xx,
-                            [
-                                quantileDDMerge(0.01, 0.50)(latency_dd),
-                                quantileDDMerge(0.01, 0.75)(latency_dd),
-                                quantileDDMerge(0.01, 0.90)(latency_dd),
-                                quantileDDMerge(0.01, 0.95)(latency_dd),
-                                quantileDDMerge(0.01, 0.99)(latency_dd)
-                            ] AS quantiles
-                        FROM endpoint_metrics_hourly
-                        WHERE client_id = ?
-                          AND service_name = ?
-                          AND time_bucket >= fromUnixTimestamp(?)
-                          AND time_bucket <= fromUnixTimestamp(?)
-                        GROUP BY service_name
-                    )
-                    "#,
-                )
-                .bind(client_id)
+                .query(&summary_sql)
+                .bind(cid)
                 .bind(service_name)
                 .bind(start_s)
                 .bind(end_s)
@@ -934,26 +902,26 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
                 .map_err(|e| DomainError::storage(e.to_string()))
         };
 
+        let apdex_sql = format!(
+            r#"
+            SELECT
+                {APDEX_COUNTS_SELECT}
+            FROM raw_hits
+            WHERE client_id = ?
+              AND service_name = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp <= fromUnixTimestamp64Milli(?)
+            "#
+        );
+
         let apdex_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        countIf(latency_ms <= ?) AS satisfied,
-                        countIf(latency_ms > ? AND latency_ms <= ?) AS tolerating,
-                        countIf(latency_ms > ?) AS frustrated
-                    FROM raw_hits
-                    WHERE client_id = ?
-                      AND service_name = ?
-                      AND timestamp >= fromUnixTimestamp64Milli(?)
-                      AND timestamp <= fromUnixTimestamp64Milli(?)
-                    "#,
-                )
+                .query(&apdex_sql)
                 .bind(t)
                 .bind(t)
                 .bind(t4)
                 .bind(t4)
-                .bind(client_id)
+                .bind(cid)
                 .bind(service_name)
                 .bind(start_ms)
                 .bind(end_ms)
@@ -998,12 +966,13 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
 
     async fn get_service_endpoints(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         tenant_config: &TenantConfig,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     ) -> Result<Vec<ServiceEndpointStat>, DomainError> {
+        let cid = client_id.as_str();
         let start_s = truncate_to_hour(start_time).timestamp();
         let end_s = end_time.timestamp();
         let start_ms = start_time.timestamp_millis();
@@ -1011,42 +980,38 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
         let t = tenant_config.apdex_threshold_ms;
         let t4 = t * 4.0;
 
+        let endpoints_sql = format!(
+            r#"
+            SELECT
+                endpoint,
+                method,
+                total_hits,
+                error_hits,
+                if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
+                quantiles
+            FROM (
+                SELECT
+                    endpoint,
+                    method,
+                    sum(total_hits) AS total_hits,
+                    sum(error_hits) AS error_hits,
+                    sum(sum_latency) AS sum_latency,
+                    {QUANTILES_SELECT}
+                FROM endpoint_metrics_hourly
+                WHERE client_id = ?
+                  AND service_name = ?
+                  AND time_bucket >= fromUnixTimestamp(?)
+                  AND time_bucket <= fromUnixTimestamp(?)
+                GROUP BY endpoint, method
+            )
+            ORDER BY total_hits DESC
+            "#
+        );
+
         let endpoints_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        endpoint,
-                        method,
-                        total_hits,
-                        error_hits,
-                        if(total_hits > 0, sum_latency / total_hits, 0.0) AS avg_latency,
-                        quantiles
-                    FROM (
-                        SELECT
-                            endpoint,
-                            method,
-                            sum(total_hits) AS total_hits,
-                            sum(error_hits) AS error_hits,
-                            sum(sum_latency) AS sum_latency,
-                            [
-                                quantileDDMerge(0.01, 0.50)(latency_dd),
-                                quantileDDMerge(0.01, 0.75)(latency_dd),
-                                quantileDDMerge(0.01, 0.90)(latency_dd),
-                                quantileDDMerge(0.01, 0.95)(latency_dd),
-                                quantileDDMerge(0.01, 0.99)(latency_dd)
-                            ] AS quantiles
-                        FROM endpoint_metrics_hourly
-                        WHERE client_id = ?
-                          AND service_name = ?
-                          AND time_bucket >= fromUnixTimestamp(?)
-                          AND time_bucket <= fromUnixTimestamp(?)
-                        GROUP BY endpoint, method
-                    )
-                    ORDER BY total_hits DESC
-                    "#,
-                )
-                .bind(client_id)
+                .query(&endpoints_sql)
+                .bind(cid)
                 .bind(service_name)
                 .bind(start_s)
                 .bind(end_s)
@@ -1055,30 +1020,30 @@ impl AnalyticsQueryReader for ClickHouseAnalyticsReader {
                 .map_err(|e| DomainError::storage(e.to_string()))
         };
 
+        let apdex_sql = format!(
+            r#"
+            SELECT
+                service_name AS key_a,
+                endpoint     AS key_b,
+                method       AS key_c,
+                {APDEX_COUNTS_SELECT}
+            FROM raw_hits
+            WHERE client_id = ?
+              AND service_name = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp <= fromUnixTimestamp64Milli(?)
+            GROUP BY service_name, endpoint, method
+            "#
+        );
+
         let apdex_fut = async {
             self.client
-                .query(
-                    r#"
-                    SELECT
-                        service_name AS key_a,
-                        endpoint     AS key_b,
-                        method       AS key_c,
-                        countIf(latency_ms <= ?) AS satisfied,
-                        countIf(latency_ms > ? AND latency_ms <= ?) AS tolerating,
-                        countIf(latency_ms > ?) AS frustrated
-                    FROM raw_hits
-                    WHERE client_id = ?
-                      AND service_name = ?
-                      AND timestamp >= fromUnixTimestamp64Milli(?)
-                      AND timestamp <= fromUnixTimestamp64Milli(?)
-                    GROUP BY service_name, endpoint, method
-                    "#,
-                )
+                .query(&apdex_sql)
                 .bind(t)
                 .bind(t)
                 .bind(t4)
                 .bind(t4)
-                .bind(client_id)
+                .bind(cid)
                 .bind(service_name)
                 .bind(start_ms)
                 .bind(end_ms)

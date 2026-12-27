@@ -3,11 +3,12 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use application::ports::control_plane::UserRepository;
-use domain::role::Role;
-use domain::updates::UserProfileUpdate;
-use domain::user::{User, UserPermissions};
-use domain::DomainError;
+use application::repositories::UserRepository;
+use domain::entities::{User, UserPermissions, UserProfileUpdate};
+use domain::security::Role;
+use domain::{AuditMetadata, ClientId, DomainError, PasswordHash, UserId};
+
+use crate::pg_helpers::{map_pg_err, parse_uuid};
 
 #[derive(sqlx::FromRow)]
 struct UserRow {
@@ -27,17 +28,16 @@ struct UserRow {
 impl UserRow {
     fn into_domain(self) -> User {
         User {
-            id: Some(self.id.to_string()),
+            id: Some(UserId::new(self.id.to_string())),
             username: self.username,
             email: self.email,
-            password: Some(self.password_hash),
+            password_hash: Some(PasswordHash::from_stored(self.password_hash)),
             role: self.role.parse().unwrap_or(Role::ClientViewer),
-            client_id: self.client_id.map(|u| u.to_string()),
+            client_id: self.client_id.map(|u| ClientId::new(u.to_string())),
             permissions: self.permissions.map(|p| p.0),
             is_active: self.is_active,
             last_login: self.last_login,
-            created_at: Some(self.created_at),
-            updated_at: Some(self.updated_at),
+            audit: AuditMetadata::from_record(None, self.created_at, self.updated_at),
         }
     }
 }
@@ -52,31 +52,24 @@ impl PostgresUserRepository {
     }
 
     fn parse_uuid(id: &str, label: &str) -> Result<Uuid, DomainError> {
-        Uuid::parse_str(id).map_err(|_| DomainError::bad_request(format!("Invalid {label} ID format")))
+        parse_uuid(id, label)
     }
 
     fn map_err(e: sqlx::Error) -> DomainError {
-        if let Some(db_err) = e.as_database_error() {
-            if db_err.code().as_deref() == Some("23505") {
-                return DomainError::conflict("User already exists");
-            }
-        }
-        DomainError::storage(e.to_string())
+        map_pg_err(e, "User already exists", Some("Super admin already exists"))
     }
 }
 
 #[async_trait]
 impl UserRepository for PostgresUserRepository {
     async fn create(&self, user: User) -> Result<User, DomainError> {
-        let raw_pw = user
-            .password
-            .as_deref()
-            .ok_or_else(|| DomainError::bad_request("Password is required"))?;
-        let hashed = bcrypt::hash(raw_pw, 10)
-            .map_err(|e| DomainError::internal(format!("Password hashing failed: {e}")))?;
+        let password_hash = user
+            .password_hash
+            .as_ref()
+            .ok_or_else(|| DomainError::bad_request("Password hash is required"))?;
 
-        let client_uuid = match user.client_id.as_deref() {
-            Some(cid) => Some(Self::parse_uuid(cid, "client")?),
+        let client_uuid = match user.client_id.as_ref() {
+            Some(cid) => Some(Self::parse_uuid(cid.as_str(), "client")?),
             None => None,
         };
         let perms_json = user.permissions.map(sqlx::types::Json);
@@ -91,7 +84,7 @@ impl UserRepository for PostgresUserRepository {
         )
         .bind(&user.username)
         .bind(&user.email)
-        .bind(&hashed)
+        .bind(password_hash.as_str())
         .bind(user.role.as_str())
         .bind(client_uuid)
         .bind(perms_json)
@@ -119,8 +112,8 @@ impl UserRepository for PostgresUserRepository {
         Ok(row.map(UserRow::into_domain))
     }
 
-    async fn find_by_id(&self, user_id: &str) -> Result<Option<User>, DomainError> {
-        let uid = Self::parse_uuid(user_id, "user")?;
+    async fn find_by_id(&self, user_id: &UserId) -> Result<Option<User>, DomainError> {
+        let uid = Self::parse_uuid(user_id.as_str(), "user")?;
         let row: Option<UserRow> = sqlx::query_as(
             r#"
             SELECT id, username, email, password_hash, role, client_id, permissions,
@@ -152,8 +145,8 @@ impl UserRepository for PostgresUserRepository {
         Ok(row.map(UserRow::into_domain))
     }
 
-    async fn find_by_client_id(&self, client_id: &str) -> Result<Vec<User>, DomainError> {
-        let cid = Self::parse_uuid(client_id, "client")?;
+    async fn find_by_client_id(&self, client_id: &ClientId) -> Result<Vec<User>, DomainError> {
+        let cid = Self::parse_uuid(client_id.as_str(), "client")?;
         let rows: Vec<UserRow> = sqlx::query_as(
             r#"
             SELECT id, username, email, password_hash, role, client_id, permissions,
@@ -172,10 +165,10 @@ impl UserRepository for PostgresUserRepository {
 
     async fn update_profile(
         &self,
-        user_id: &str,
+        user_id: &UserId,
         updates: UserProfileUpdate,
     ) -> Result<Option<User>, DomainError> {
-        let uid = Self::parse_uuid(user_id, "user")?;
+        let uid = Self::parse_uuid(user_id.as_str(), "user")?;
         let row: Option<UserRow> = sqlx::query_as(
             r#"
             UPDATE users
@@ -197,8 +190,8 @@ impl UserRepository for PostgresUserRepository {
         Ok(row.map(UserRow::into_domain))
     }
 
-    async fn deactivate(&self, user_id: &str) -> Result<Option<User>, DomainError> {
-        let uid = Self::parse_uuid(user_id, "user")?;
+    async fn deactivate(&self, user_id: &UserId) -> Result<Option<User>, DomainError> {
+        let uid = Self::parse_uuid(user_id.as_str(), "user")?;
         let row: Option<UserRow> = sqlx::query_as(
             r#"
             UPDATE users SET is_active = FALSE, updated_at = NOW()
@@ -215,8 +208,8 @@ impl UserRepository for PostgresUserRepository {
         Ok(row.map(UserRow::into_domain))
     }
 
-    async fn activate(&self, user_id: &str) -> Result<Option<User>, DomainError> {
-        let uid = Self::parse_uuid(user_id, "user")?;
+    async fn activate(&self, user_id: &UserId) -> Result<Option<User>, DomainError> {
+        let uid = Self::parse_uuid(user_id.as_str(), "user")?;
         let row: Option<UserRow> = sqlx::query_as(
             r#"
             UPDATE users SET is_active = TRUE, updated_at = NOW()
@@ -233,8 +226,8 @@ impl UserRepository for PostgresUserRepository {
         Ok(row.map(UserRow::into_domain))
     }
 
-    async fn update_last_login(&self, user_id: &str) -> Result<(), DomainError> {
-        let uid = Self::parse_uuid(user_id, "user")?;
+    async fn update_last_login(&self, user_id: &UserId) -> Result<(), DomainError> {
+        let uid = Self::parse_uuid(user_id.as_str(), "user")?;
         sqlx::query("UPDATE users SET last_login = NOW() WHERE id = $1")
             .bind(uid)
             .execute(&self.pool)

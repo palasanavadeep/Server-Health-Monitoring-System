@@ -3,18 +3,19 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use jsonwebtoken::{encode, EncodingKey, Header};
 
-use domain::role::Role;
-use domain::updates::UserProfileUpdate;
-use domain::user::{JwtClaims, User};
-use domain::DomainError;
+use domain::entities::{User, UserProfileUpdate};
+use domain::security::Role;
+use domain::{AuthPrincipal, DomainError, UserId};
 
 use crate::config::{JwtConfig, PasswordPolicyConfig};
 use crate::dto::response::auth::UserResponse;
-use crate::ports::control_plane::UserRepository;
-use crate::security::password::SecurityUtils;
+use crate::repositories::UserRepository;
+use crate::security::password::PasswordPolicyValidator;
+use crate::security::{JwtClaims, PasswordHasher};
 
 pub struct AuthService {
     user_repository: Arc<dyn UserRepository>,
+    password_hasher: Arc<dyn PasswordHasher>,
     jwt_config: JwtConfig,
     password_policy: PasswordPolicyConfig,
 }
@@ -22,11 +23,13 @@ pub struct AuthService {
 impl AuthService {
     pub fn new(
         user_repository: Arc<dyn UserRepository>,
+        password_hasher: Arc<dyn PasswordHasher>,
         jwt_config: JwtConfig,
         password_policy: PasswordPolicyConfig,
     ) -> Self {
         Self {
             user_repository,
+            password_hasher,
             jwt_config,
             password_policy,
         }
@@ -44,25 +47,13 @@ impl AuthService {
             return Err(DomainError::bad_request("Super admin already exists"));
         }
 
-        let validation = SecurityUtils::validate_password(password, &self.password_policy);
+        let validation = PasswordPolicyValidator::validate(password, &self.password_policy);
         if !validation.success {
             return Err(DomainError::bad_request(validation.errors.join(", ")));
         }
 
-        let user = User {
-            id: None,
-            username: username.to_string(),
-            email: email.to_string(),
-            password: Some(password.to_string()),
-            role: Role::SuperAdmin,
-            client_id: None,
-            permissions: None,
-            is_active: true,
-            last_login: None,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let password_hash = self.password_hasher.hash_password(password).await?;
+        let user = User::new(username, email, password_hash, Role::SuperAdmin, None);
         let created = self.user_repository.create(user).await?;
         Ok(created.into())
     }
@@ -70,12 +61,15 @@ impl AuthService {
     #[tracing::instrument(skip(self, password), fields(email = %email, role = %role))]
     pub async fn register(
         &self,
+        principal: &AuthPrincipal,
         username: &str,
         email: &str,
         password: &str,
         role: &str,
     ) -> Result<UserResponse, DomainError> {
-        let validation = SecurityUtils::validate_password(password, &self.password_policy);
+        principal.require_super_admin()?;
+
+        let validation = PasswordPolicyValidator::validate(password, &self.password_policy);
         if !validation.success {
             return Err(DomainError::bad_request(validation.errors.join(", ")));
         }
@@ -88,20 +82,8 @@ impl AuthService {
             .parse()
             .map_err(|_| DomainError::bad_request("Invalid role"))?;
 
-        let user = User {
-            id: None,
-            username: username.to_string(),
-            email: email.to_string(),
-            password: Some(password.to_string()),
-            role: parsed_role,
-            client_id: None,
-            permissions: None,
-            is_active: true,
-            last_login: None,
-            created_at: None,
-            updated_at: None,
-        };
-
+        let password_hash = self.password_hasher.hash_password(password).await?;
+        let user = User::new(username, email, password_hash, parsed_role, None);
         let created = self.user_repository.create(user).await?;
         Ok(created.into())
     }
@@ -118,30 +100,30 @@ impl AuthService {
             .await?
             .ok_or_else(|| DomainError::unauthorized("Invalid credentials"))?;
 
-        if !user.is_active {
-            return Err(DomainError::forbidden("Account is deactivated"));
-        }
+        user.verify_active()?;
 
-        let stored_password = user
-            .password
+        let stored_hash = user
+            .password_hash
             .as_ref()
-            .ok_or_else(|| DomainError::internal("No password set"))?;
+            .ok_or_else(|| DomainError::internal("No password hash stored"))?;
 
-        let is_valid = bcrypt::verify(password, stored_password)
-            .map_err(|e| DomainError::internal(format!("Password verification failed: {e}")))?;
+        let is_valid = self
+            .password_hasher
+            .verify_password(password, stored_hash)
+            .await?;
 
         if !is_valid {
             return Err(DomainError::unauthorized("Invalid credentials"));
         }
 
-        let user_id_str = user.id.clone().unwrap_or_default();
-        self.user_repository.update_last_login(&user_id_str).await?;
+        let user_id = user.id.clone().unwrap_or_default();
+        self.user_repository.update_last_login(&user_id).await?;
 
         let token = self.generate_token(&user)?;
         Ok((user.into(), token))
     }
 
-    pub async fn get_profile(&self, user_id: &str) -> Result<UserResponse, DomainError> {
+    pub async fn get_profile(&self, user_id: &UserId) -> Result<UserResponse, DomainError> {
         let user = self
             .user_repository
             .find_by_id(user_id)
@@ -152,7 +134,7 @@ impl AuthService {
 
     pub async fn update_profile(
         &self,
-        user_id: &str,
+        user_id: &UserId,
         updates: UserProfileUpdate,
     ) -> Result<UserResponse, DomainError> {
         if updates.is_empty() {
@@ -168,36 +150,10 @@ impl AuthService {
         Ok(user.into())
     }
 
-    fn can_manage_user_status(
-        caller_user_id: &str,
-        caller_role: &str,
-        caller_client_id: Option<&str>,
-        target_user: &User,
-    ) -> bool {
-        if caller_role == Role::SuperAdmin.as_str() {
-            return true;
-        }
-        if let Some(ref target_id) = target_user.id {
-            if target_id == caller_user_id {
-                return true;
-            }
-        }
-        if caller_role == Role::ClientAdmin.as_str() && target_user.role != Role::SuperAdmin {
-            if let (Some(caller_cid), Some(target_cid)) =
-                (caller_client_id, target_user.client_id.as_deref())
-            {
-                return caller_cid == target_cid;
-            }
-        }
-        false
-    }
-
     pub async fn deactivate_user(
         &self,
-        target_user_id: &str,
-        caller_user_id: &str,
-        caller_role: &str,
-        caller_client_id: Option<&str>,
+        principal: &AuthPrincipal,
+        target_user_id: &UserId,
     ) -> Result<UserResponse, DomainError> {
         let target_user = self
             .user_repository
@@ -205,8 +161,7 @@ impl AuthService {
             .await?
             .ok_or_else(|| DomainError::not_found("User not found"))?;
 
-        if !Self::can_manage_user_status(caller_user_id, caller_role, caller_client_id, &target_user)
-        {
+        if !principal.can_manage_user(&target_user) {
             return Err(DomainError::forbidden(
                 "Access denied - Only super_admin, client_admin of the organization, or the user themselves can deactivate this account",
             ));
@@ -223,10 +178,8 @@ impl AuthService {
 
     pub async fn activate_user(
         &self,
-        target_user_id: &str,
-        caller_user_id: &str,
-        caller_role: &str,
-        caller_client_id: Option<&str>,
+        principal: &AuthPrincipal,
+        target_user_id: &UserId,
     ) -> Result<UserResponse, DomainError> {
         let target_user = self
             .user_repository
@@ -234,8 +187,7 @@ impl AuthService {
             .await?
             .ok_or_else(|| DomainError::not_found("User not found"))?;
 
-        if !Self::can_manage_user_status(caller_user_id, caller_role, caller_client_id, &target_user)
-        {
+        if !principal.can_manage_user(&target_user) {
             return Err(DomainError::forbidden(
                 "Access denied - Only super_admin, client_admin of the organization, or the user themselves can activate this account",
             ));
@@ -250,37 +202,20 @@ impl AuthService {
         Ok(updated.into())
     }
 
-    pub async fn check_super_admin_permissions(&self, user_id: &str) -> Result<bool, DomainError> {
-        let user = self
-            .user_repository
-            .find_by_id(user_id)
-            .await?
-            .ok_or_else(|| DomainError::not_found("User not found"))?;
-        Ok(user.role == Role::SuperAdmin)
-    }
-
     fn generate_token(&self, user: &User) -> Result<String, DomainError> {
         let user_id = user.id.clone().unwrap_or_default();
         let now = Utc::now();
         let expires_in = Self::parse_expires_in(&self.jwt_config.expires_in);
         let exp = now + expires_in;
 
-        let is_super_admin = user.role == Role::SuperAdmin;
-        let can_view_analytics = is_super_admin
-            || user
-                .permissions
-                .as_ref()
-                .map(|p| p.can_view_analytics)
-                .unwrap_or(false);
-
         let claims = JwtClaims {
             user_id,
             email: user.email.clone(),
             username: user.username.clone(),
-            role: user.role.to_string(),
+            role: user.role,
             client_id: user.client_id.clone(),
-            is_super_admin,
-            can_view_analytics,
+            is_super_admin: user.role.is_super_admin(),
+            can_view_analytics: user.can_view_analytics(),
             iat: now.timestamp(),
             exp: exp.timestamp(),
         };

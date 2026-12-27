@@ -2,9 +2,11 @@ use async_trait::async_trait;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use application::ports::control_plane::TenantConfigRepository;
-use domain::tenant_config::{TenantConfig, TenantConfigUpdate};
-use domain::DomainError;
+use application::repositories::TenantConfigRepository;
+use domain::config::{TenantConfig, TenantConfigUpdate};
+use domain::{ClientId, DomainError};
+
+use crate::pg_helpers::parse_uuid;
 
 #[derive(sqlx::FromRow)]
 struct TenantConfigRow {
@@ -26,9 +28,8 @@ impl PostgresTenantConfigRepository {
 
 #[async_trait]
 impl TenantConfigRepository for PostgresTenantConfigRepository {
-    async fn get(&self, client_id: &str) -> Result<Option<TenantConfig>, DomainError> {
-        let cid = Uuid::parse_str(client_id)
-            .map_err(|_| DomainError::bad_request("Invalid client ID format"))?;
+    async fn get(&self, client_id: &ClientId) -> Result<Option<TenantConfig>, DomainError> {
+        let cid = parse_uuid(client_id.as_str(), "client")?;
 
         let row: Option<TenantConfigRow> = sqlx::query_as(
             r#"
@@ -43,7 +44,7 @@ impl TenantConfigRepository for PostgresTenantConfigRepository {
         .map_err(|e| DomainError::storage(e.to_string()))?;
 
         Ok(row.map(|r| TenantConfig {
-            client_id: r.client_id.to_string(),
+            client_id: ClientId::new(r.client_id.to_string()),
             apdex_threshold_ms: r.apdex_threshold_ms,
             data_retention_days: r.data_retention_days,
             daily_ingest_quota: r.daily_ingest_quota,
@@ -51,8 +52,7 @@ impl TenantConfigRepository for PostgresTenantConfigRepository {
     }
 
     async fn upsert(&self, config: &TenantConfig) -> Result<(), DomainError> {
-        let cid = Uuid::parse_str(&config.client_id)
-            .map_err(|_| DomainError::bad_request("Invalid client ID format"))?;
+        let cid = parse_uuid(config.client_id.as_str(), "client")?;
 
         sqlx::query(
             r#"
@@ -79,11 +79,10 @@ impl TenantConfigRepository for PostgresTenantConfigRepository {
 
     async fn update(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         patch: &TenantConfigUpdate,
     ) -> Result<(), DomainError> {
-        let cid = Uuid::parse_str(client_id)
-            .map_err(|_| DomainError::bad_request("Invalid client ID format"))?;
+        let cid = parse_uuid(client_id.as_str(), "client")?;
 
         let mut qb: QueryBuilder<Postgres> =
             QueryBuilder::new("UPDATE client_metric_config SET updated_at = NOW()");

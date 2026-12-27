@@ -2,23 +2,23 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 
-use domain::metrics::ServiceHealthStatus;
-use domain::tenant_config::TenantConfig;
-use domain::DomainError;
+use domain::config::TenantConfig;
+use domain::telemetry::metrics::ServiceHealthStatus;
+use domain::{ClientId, DomainError};
 
 use crate::dto::response::analytics::{
     ApiMetricsResponse, DashboardResponse, EndpointMetricsResponse, EndpointStatResponse,
     OverallStatsResponse, ServiceEndpointStatResponse, ServiceHealthResponse,
     ServiceMetricsResponse, ServiceSummaryResponse, TimeRange, TimeSeriesEntryResponse,
 };
-use crate::ports::analytics::AnalyticsQueryReader;
+use crate::repositories::AnalyticsReader;
 
 pub struct AnalyticsService {
-    reader: Arc<dyn AnalyticsQueryReader>,
+    reader: Arc<dyn AnalyticsReader>,
 }
 
 impl AnalyticsService {
-    pub fn new(reader: Arc<dyn AnalyticsQueryReader>) -> Self {
+    pub fn new(reader: Arc<dyn AnalyticsReader>) -> Self {
         Self { reader }
     }
 
@@ -51,7 +51,7 @@ impl AnalyticsService {
 
     pub async fn get_overall_stats(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         start_ms: Option<i64>,
         end_ms: Option<i64>,
     ) -> Result<OverallStatsResponse, DomainError> {
@@ -72,7 +72,7 @@ impl AnalyticsService {
 
     pub async fn get_top_endpoints(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         limit: i64,
         start_ms: Option<i64>,
         end_ms: Option<i64>,
@@ -100,7 +100,7 @@ impl AnalyticsService {
 
     pub async fn get_time_series(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         start_ms: Option<i64>,
         end_ms: Option<i64>,
         limit: i64,
@@ -129,8 +129,10 @@ impl AnalyticsService {
 
     pub async fn get_endpoint_metrics_page(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         tenant_config: &TenantConfig,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
         page: i64,
         limit: i64,
     ) -> Result<(Vec<ApiMetricsResponse>, i64, i64, i64), DomainError> {
@@ -138,9 +140,20 @@ impl AnalyticsService {
         let limit = limit.clamp(1, 100);
         let offset = (page - 1) * limit;
 
+        let default_days = tenant_config.data_retention_days.clamp(1, 30) as i64;
+        let end = end_ms
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or_else(Utc::now);
+        let retention_floor =
+            Utc::now() - Duration::days(tenant_config.data_retention_days.max(1) as i64);
+        let start = start_ms
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or_else(|| end - Duration::days(default_days))
+            .max(retention_floor);
+
         let (rows, total) = self
             .reader
-            .get_endpoint_metrics_page(client_id, tenant_config, limit, offset)
+            .get_endpoint_metrics_page(client_id, tenant_config, start, end, limit, offset)
             .await?;
 
         let items = rows
@@ -168,7 +181,7 @@ impl AnalyticsService {
 
     pub async fn get_endpoint_metrics(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         endpoint: &str,
         method: &str,
@@ -201,7 +214,7 @@ impl AnalyticsService {
 
     pub async fn get_dashboard(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         start_ms: Option<i64>,
         end_ms: Option<i64>,
     ) -> DashboardResponse {
@@ -230,7 +243,7 @@ impl AnalyticsService {
 
     pub async fn get_services_health(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         tenant_config: &TenantConfig,
         start_ms: Option<i64>,
         end_ms: Option<i64>,
@@ -269,7 +282,7 @@ impl AnalyticsService {
 
     pub async fn get_service_metrics(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         tenant_config: &TenantConfig,
         start_ms: Option<i64>,

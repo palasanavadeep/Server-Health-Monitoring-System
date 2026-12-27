@@ -1,32 +1,33 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::ingest::RawHitRecord;
-use domain::metrics::{
+
+use domain::config::TenantConfig;
+use domain::telemetry::ingest::RawHitRecord;
+use domain::telemetry::metrics::{
     ApiMetricsEntry, EndpointMetrics, EndpointStat, OverallStats, ServiceEndpointStat,
     ServiceSummary, TimeSeriesEntry,
 };
-use domain::tenant_config::TenantConfig;
-use domain::DomainError;
+use domain::{ClientId, DomainError};
 
-/// CQRS Command / Write-side port for persisting raw API hits in micro-batches.
+/// Write-side analytics contract for persisting raw hit micro-batches.
 #[async_trait]
-pub trait AnalyticsBatchWriter: Send + Sync {
+pub trait AnalyticsWriter: Send + Sync {
     async fn write_raw_hits(&self, records: &[RawHitRecord]) -> Result<(), DomainError>;
 }
 
-/// CQRS Query / Read-side port for analytics dashboards and service health queries.
+/// Read-side analytics contract for dashboards, percentile rollups, and service health.
 #[async_trait]
-pub trait AnalyticsQueryReader: Send + Sync {
+pub trait AnalyticsReader: Send + Sync {
     async fn get_overall_stats(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
     ) -> Result<OverallStats, DomainError>;
 
     async fn get_top_endpoints(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         limit: i64,
         start_time: Option<DateTime<Utc>>,
         end_time: Option<DateTime<Utc>>,
@@ -34,7 +35,7 @@ pub trait AnalyticsQueryReader: Send + Sync {
 
     async fn get_time_series(
         &self,
-        client_id: Option<&str>,
+        client_id: Option<&ClientId>,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
         limit: i64,
@@ -42,15 +43,17 @@ pub trait AnalyticsQueryReader: Send + Sync {
 
     async fn get_endpoint_metrics_page(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         tenant_config: &TenantConfig,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<ApiMetricsEntry>, i64), DomainError>;
 
     async fn get_endpoint_metrics(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         endpoint: &str,
         method: &str,
@@ -61,7 +64,7 @@ pub trait AnalyticsQueryReader: Send + Sync {
 
     async fn get_all_services_summary(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         tenant_config: &TenantConfig,
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
@@ -69,7 +72,7 @@ pub trait AnalyticsQueryReader: Send + Sync {
 
     async fn get_service_summary(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         tenant_config: &TenantConfig,
         start_time: DateTime<Utc>,
@@ -78,7 +81,7 @@ pub trait AnalyticsQueryReader: Send + Sync {
 
     async fn get_service_endpoints(
         &self,
-        client_id: &str,
+        client_id: &ClientId,
         service_name: &str,
         tenant_config: &TenantConfig,
         start_time: DateTime<Utc>,
